@@ -7,3 +7,5 @@ license = "LicenseRef-proprietary"
 publish = false
 
 [dependencies]
+pipbong-policy = { path = "../pipbong-policy" }
+serde_json = "1"

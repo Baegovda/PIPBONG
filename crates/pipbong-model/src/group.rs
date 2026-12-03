@@ -22,6 +22,10 @@ impl FeatureGroup {
         &self.name
     }
 
+    pub fn set_id(&mut self, id: impl Into<String>) {
+        self.id = id.into();
+    }
+
     pub fn set_name(&mut self, name: impl Into<String>) {
         self.name = name.into();
     }

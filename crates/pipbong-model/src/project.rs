@@ -1,14 +1,57 @@
 use crate::{Feature, FeatureGroup};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Project {
+    version: i64,
+    target_window_title: String,
+    project_directory: String,
     features: Vec<Feature>,
     groups: Vec<FeatureGroup>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            target_window_title: String::new(),
+            project_directory: String::new(),
+            features: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
 }
 
 impl Project {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    pub fn target_window_title(&self) -> &str {
+        &self.target_window_title
+    }
+
+    pub fn set_target_window_title(&mut self, title: impl Into<String>) {
+        self.target_window_title = title.into();
+    }
+
+    pub fn project_directory(&self) -> &str {
+        &self.project_directory
+    }
+
+    pub fn set_project_directory(&mut self, directory: impl Into<String>) {
+        self.project_directory = directory.into();
+    }
+
+    pub fn push_feature(&mut self, feature: Feature) {
+        self.features.push(feature);
+    }
+
+    pub fn push_group(&mut self, group: FeatureGroup) {
+        self.groups.push(group);
     }
 
     pub fn feature_count(&self) -> usize {

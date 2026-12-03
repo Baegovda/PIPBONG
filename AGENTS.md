@@ -2036,6 +2036,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 ### Added
 
 - Rust workspace (`Cargo.toml`, `crates/pipbong-policy`, `crates/pipbong-model`) ports `SessionRunPolicy` (including the exhaustive/fuzz invariants and libstdc++ `mt19937` fuzz stream) and `FeatureGroupMutation` / feature moves. `cargo test` is the parity check. The Windows app is still the C++ build; this is not a product cutover.
+- `pipbong-model` now loads and saves project/feature JSON with the C++ omission rules: workflow blocks (`Wait`, `Text`, `KeyPress`, `Click`, `ImageFind`), loop regions, hotkeys, trigger-list animations, and pointer feedback. Legacy `Toggle` and `Comment` load as `RepeatCount` and `Text`. ROI pixel migration takes an explicit target frame and stays empty when no frame is supplied. `repair_on_load` still runs after features are read.
 
 ## [0.8.402] - 2026-11-10
 
