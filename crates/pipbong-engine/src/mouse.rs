@@ -2,7 +2,9 @@
 //! The cursor is placed with `SetCursorPos`, not an absolute mouse event.
 //! A button-up does not place the cursor. A wheel does, even on release.
 //! A screen tap is a separate down and up. A cursor tap sends both in one call.
-//! Timing between those calls is not included.
+//! A successful cursor placement waits 16 ms. A screen tap holds 12 ms, then
+//! waits 8 ms before the next tap. A cursor tap waits 1 ms, and a wheel waits 10 ms.
+//! A point already within 2 px is not placed again. These waits are not workflow sleeps.
 
 use crate::platform::ClickKind;
 
@@ -18,6 +20,12 @@ pub const MOUSE_WHEEL: u32 = 0x0800;
 pub const XBUTTON1: i32 = 1;
 pub const XBUTTON2: i32 = 2;
 pub const WHEEL_DELTA: i32 = 120;
+pub const CURSOR_SETTLE_MS: u32 = 16;
+pub const TAP_HOLD_MS: u32 = 12;
+pub const MULTI_CLICK_GAP_MS: u32 = 8;
+pub const CURSOR_MULTI_CLICK_GAP_MS: u32 = 1;
+pub const WHEEL_REPEAT_GAP_MS: u32 = 10;
+pub const CURSOR_TOLERANCE_PX: i64 = 2;
 
 /// One `INPUT_MOUSE` record. `batch` groups records that share one `SendInput` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +61,33 @@ pub fn places_screen_cursor(button: &str, action: &str) -> bool {
         return action != "MoveOnly";
     }
     button_edges(button).is_some() && action != "Up" && action != "MoveOnly"
+}
+
+/// Milliseconds between the down and up of one screen tap. A cursor tap has none.
+pub fn screen_tap_hold_ms(kind: ClickKind, button: &str, action: &str) -> Option<u32> {
+    if kind != ClickKind::Click || !is_tap(action) || button_edges(button).is_none() {
+        return None;
+    }
+    Some(TAP_HOLD_MS)
+}
+
+/// Milliseconds before another repeat of the same click. The last repeat has none.
+pub fn repeat_gap_ms(kind: ClickKind, button: &str, action: &str) -> Option<u32> {
+    if wheel_delta(button).is_some() {
+        return Some(WHEEL_REPEAT_GAP_MS);
+    }
+    if !is_tap(action) || button_edges(button).is_none() {
+        return None;
+    }
+    match kind {
+        ClickKind::CursorClick => Some(CURSOR_MULTI_CLICK_GAP_MS),
+        ClickKind::Click => Some(MULTI_CLICK_GAP_MS),
+        ClickKind::Move => None,
+    }
+}
+
+fn is_tap(action: &str) -> bool {
+    action != "Down" && action != "Up" && action != "MoveOnly"
 }
 
 fn wheel_delta(button: &str) -> Option<i32> {

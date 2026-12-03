@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::keyboard::{keyboard_input, KeyboardInput};
-use crate::mouse::{mouse_send_groups, MouseInput};
+use crate::mouse::{
+    mouse_send_groups, screen_tap_hold_ms, MouseInput, CURSOR_SETTLE_MS, CURSOR_TOLERANCE_PX,
+};
 use crate::platform::{
     ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, MouseMove, TextUnit, UnicodeStroke,
 };
@@ -156,9 +158,12 @@ pub struct RunContext {
     pub keyboard_inputs: Vec<KeyboardInput>,
     /// Button and wheel packets. A shared `batch` is one `SendInput` call.
     pub mouse_inputs: Vec<MouseInput>,
-    /// Screen points placed with `SetCursorPos` before a click. One entry per click.
+    /// Screen points placed with `SetCursorPos`. A later click within 2 px does not place again.
     pub cursor_points: Vec<(i64, i64)>,
+    /// Mouse-input waits in milliseconds. These are not workflow sleeps.
+    pub input_pauses: Vec<u32>,
     next_mouse_batch: u32,
+    settled_cursor: Option<(i64, i64)>,
     /// Modifiers this run pressed and has not released. User-held keys stay on the platform snapshot.
     pub pipbong_ctrl: bool,
     pub pipbong_alt: bool,
@@ -275,7 +280,9 @@ impl Default for RunContext {
             keyboard_inputs: Vec::new(),
             mouse_inputs: Vec::new(),
             cursor_points: Vec::new(),
+            input_pauses: Vec::new(),
             next_mouse_batch: 1,
+            settled_cursor: None,
             pipbong_ctrl: false,
             pipbong_alt: false,
             pipbong_shift: false,
@@ -616,21 +623,54 @@ impl RunContext {
     }
 
     pub fn note_screen_cursor(&mut self, x: i64, y: i64) {
+        if self.cursor_is_near(x, y) {
+            return;
+        }
         self.cursor_points.push((x, y));
+        self.input_pauses.push(CURSOR_SETTLE_MS);
+        self.settled_cursor = Some((x, y));
+    }
+
+    pub fn note_input_pause(&mut self, ms: u32) {
+        self.input_pauses.push(ms);
     }
 
     pub fn record_click(&mut self, command: ClickCommand) {
         if command.kind == ClickKind::Move {
             self.cursor_points.push((command.x, command.y));
+            self.settled_cursor = Some((command.x, command.y));
         }
-        for group in mouse_send_groups(command.kind, &command.button, &command.action) {
+        let hold = screen_tap_hold_ms(command.kind, &command.button, &command.action);
+        let groups = mouse_send_groups(command.kind, &command.button, &command.action);
+        for (index, group) in groups.iter().enumerate() {
+            if index > 0 {
+                if let Some(ms) = hold {
+                    self.input_pauses.push(ms);
+                }
+            }
             let batch = self.next_mouse_batch;
             self.next_mouse_batch = self.next_mouse_batch.saturating_add(1);
             for (flags, data) in group {
-                self.mouse_inputs.push(MouseInput { flags, data, batch });
+                self.mouse_inputs.push(MouseInput {
+                    flags: *flags,
+                    data: *data,
+                    batch,
+                });
             }
         }
         self.clicks.push(command);
+    }
+
+    fn cursor_is_near(&self, x: i64, y: i64) -> bool {
+        let Some((sx, sy)) = self.settled_cursor else {
+            return false;
+        };
+        let dx = x - sx;
+        let dy = y - sy;
+        dx >= -CURSOR_TOLERANCE_PX
+            && dx <= CURSOR_TOLERANCE_PX
+            && dy >= -CURSOR_TOLERANCE_PX
+            && dy <= CURSOR_TOLERANCE_PX
     }
 }
 

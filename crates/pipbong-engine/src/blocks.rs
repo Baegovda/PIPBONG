@@ -11,7 +11,7 @@ use crate::context::{
     WindowPercent,
 };
 use crate::hold_release::{client_move_lparam, mouse_move_key_state, MOUSE_MOVE_MESSAGE};
-use crate::mouse::places_screen_cursor;
+use crate::mouse::{places_screen_cursor, repeat_gap_ms};
 use crate::platform::{
     ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, MouseMove,
     Platform, TextUnit, UnicodeStroke,
@@ -724,11 +724,17 @@ fn emit_repeated_clicks<P: Platform>(
     platform: &mut P,
 ) {
     let times = click_times(block);
-    for _ in 0..times {
+    let gap = repeat_gap_ms(kind, &block.button, &block.action);
+    for index in 0..times {
         let mut command = click_command(kind, x, y, block);
         command.count = 1;
         platform.click(command, ctx);
         track_button(block, ctx);
+        if index + 1 < times {
+            if let Some(ms) = gap {
+                ctx.note_input_pause(ms);
+            }
+        }
     }
 }
 
