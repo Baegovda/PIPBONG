@@ -210,11 +210,11 @@ impl Feature {
         self.roi_correction_expand_percent = snap_roi_expand(percent);
     }
 
-    pub(crate) fn edit_first_template_roi_on_start(&self) -> bool {
+    pub fn edit_first_template_roi_on_start(&self) -> bool {
         self.edit_first_template_roi_on_start
     }
 
-    pub(crate) fn set_edit_first_template_roi_on_start(&mut self, enabled: bool) {
+    pub fn set_edit_first_template_roi_on_start(&mut self, enabled: bool) {
         self.edit_first_template_roi_on_start = enabled;
     }
 

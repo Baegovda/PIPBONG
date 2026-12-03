@@ -70,6 +70,10 @@ impl Project {
         self.features.iter().find(|feature| feature.id() == id)
     }
 
+    pub fn feature_by_id_mut(&mut self, id: &str) -> Option<&mut Feature> {
+        self.features.iter_mut().find(|feature| feature.id() == id)
+    }
+
     pub fn add_feature(&mut self, name: impl Into<String>) -> usize {
         self.features.push(Feature::new(name));
         self.features.len() - 1
