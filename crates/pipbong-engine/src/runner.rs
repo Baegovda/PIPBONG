@@ -470,6 +470,7 @@ fn last_image_find(workflow: &Workflow) -> i64 {
 mod tests {
     use super::*;
     use crate::context::SYNTHETIC_SUPPRESS_MS;
+    use crate::keyboard::KeyboardInput;
     use crate::platform::{
         ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
     };
@@ -830,6 +831,57 @@ mod tests {
         );
         assert!(ctx.synthetic_keys.contains(&0x0D));
         assert_eq!(ctx.synthetic_suppress_until(0x0D), Some(350));
+    }
+
+    #[test]
+    fn known_keys_are_scancodes_and_session_release_uses_the_same_form() {
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
+        let mut down = key_press(0x25);
+        down.action = "Down".into();
+        let workflow = Workflow {
+            blocks: vec![key_q(), Block::KeyPress(down)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(
+            ctx.keyboard_inputs,
+            vec![
+                KeyboardInput {
+                    virtual_key: 0,
+                    scan: 0x10,
+                    key_up: false,
+                    scancode: true,
+                    extended: false,
+                },
+                KeyboardInput {
+                    virtual_key: 0,
+                    scan: 0x10,
+                    key_up: true,
+                    scancode: true,
+                    extended: false,
+                },
+                KeyboardInput {
+                    virtual_key: 0,
+                    scan: 0x4B,
+                    key_up: false,
+                    scancode: true,
+                    extended: true,
+                },
+            ]
+        );
+        ctx.release_tracked_input();
+        assert_eq!(
+            ctx.keyboard_inputs.last().copied(),
+            Some(KeyboardInput {
+                virtual_key: 0,
+                scan: 0x4B,
+                key_up: true,
+                scancode: true,
+                extended: true,
+            })
+        );
     }
 
     #[test]

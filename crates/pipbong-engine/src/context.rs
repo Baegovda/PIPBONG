@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::keyboard::{keyboard_input, KeyboardInput};
 use crate::platform::{
     ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
 };
@@ -148,6 +149,8 @@ pub struct RunContext {
     pub events: Vec<RunEvent>,
     pub keys: Vec<KeyCommand>,
     pub key_edges: Vec<KeyEdge>,
+    /// Scancode form of each sent edge, including an untracked session release.
+    pub keyboard_inputs: Vec<KeyboardInput>,
     /// Modifiers this run pressed and has not released. User-held keys stay on the platform snapshot.
     pub pipbong_ctrl: bool,
     pub pipbong_alt: bool,
@@ -259,6 +262,7 @@ impl Default for RunContext {
             events: Vec::new(),
             keys: Vec::new(),
             key_edges: Vec::new(),
+            keyboard_inputs: Vec::new(),
             pipbong_ctrl: false,
             pipbong_alt: false,
             pipbong_shift: false,
@@ -428,7 +432,7 @@ impl RunContext {
             if modifier_held_at_session_start(normalized, self.session_modifiers) {
                 continue;
             }
-            self.key_edges.push(KeyEdge {
+            self.record_key_edge(KeyEdge {
                 virtual_key: normalized,
                 down: false,
             });
@@ -592,6 +596,8 @@ impl RunContext {
     }
 
     pub fn record_key_edge(&mut self, edge: KeyEdge) {
+        self.keyboard_inputs
+            .push(keyboard_input(edge.virtual_key, edge.down));
         self.key_edges.push(edge);
     }
 
