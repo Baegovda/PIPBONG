@@ -4,7 +4,9 @@ use pipbong_vision::{
     region_is_grayscale, to_gray, BgrImage, GrayImage, MatchHit, MatchOptions,
 };
 
-use crate::context::{regions_overlap, ProgressKind, RunContext, RunEvent};
+use crate::context::{
+    regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame,
+};
 use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
 
 pub struct BlockOutcome {
@@ -487,6 +489,11 @@ fn poll_image_find<P: Platform>(
         ..MatchOptions::default()
     };
     let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
+    if !monitor {
+        if let Some(replay) = replay_remembered(block, ctx, 0, 0) {
+            return replay;
+        }
+    }
     let max_misses = effective_max_misses(block, ctx.max_miss_attempts, monitor);
     let require_all = block.template_match_mode == "All";
     let mut misses = 0i64;
@@ -531,24 +538,10 @@ fn poll_image_find<P: Platform>(
         match_work_ms += (platform.now_ms() - started).max(0);
 
         if let Some(selected) = matched {
-            for rect in &selected.rects {
-                ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
+            if let Some(image) = haystack.as_ref() {
+                remember_gray(image, &templates, block, &options, &selected, ctx);
             }
-            ctx.events.push(RunEvent::Progress {
-                index: ctx.active_block,
-                kind: ProgressKind::ImageFindSuccess,
-            });
-            return FindResult {
-                matched: true,
-                message: selected.message,
-                detection_failed: false,
-                confidence: selected.confidence,
-                threshold: block.threshold,
-                point: Some(selected.point),
-                screen_point: Some(selected.point),
-                poll_attempts: polls,
-                match_duration_ms: match_work_ms,
-            };
+            return finish_found(block, ctx, selected, polls, match_work_ms);
         }
 
         ctx.events.push(RunEvent::Progress {
@@ -591,6 +584,11 @@ fn poll_color_image_find<P: Platform>(
         ..MatchOptions::default()
     };
     let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
+    if !monitor {
+        if let Some(replay) = replay_remembered(block, ctx, 0, 0) {
+            return replay;
+        }
+    }
     let max_misses = effective_max_misses(block, ctx.max_miss_attempts, monitor);
     let require_all = block.template_match_mode == "All";
     let mut misses = 0i64;
@@ -630,24 +628,10 @@ fn poll_color_image_find<P: Platform>(
         }
         match_work_ms += (platform.now_ms() - started).max(0);
         if let Some(selected) = matched {
-            for rect in &selected.rects {
-                ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
+            if let Some(image) = haystack.as_ref() {
+                remember_color(image, &templates, block, &options, &selected, ctx);
             }
-            ctx.events.push(RunEvent::Progress {
-                index: ctx.active_block,
-                kind: ProgressKind::ImageFindSuccess,
-            });
-            return FindResult {
-                matched: true,
-                message: selected.message,
-                detection_failed: false,
-                confidence: selected.confidence,
-                threshold: block.threshold,
-                point: Some(selected.point),
-                screen_point: Some(selected.point),
-                poll_attempts: polls,
-                match_duration_ms: match_work_ms,
-            };
+            return finish_found(block, ctx, selected, polls, match_work_ms);
         }
         ctx.events.push(RunEvent::Progress {
             index: ctx.active_block,
@@ -677,6 +661,7 @@ struct SelectedMatch {
     confidence: f64,
     point: (i64, i64),
     rects: Vec<(i32, i32, i32, i32)>,
+    template_indexes: Vec<usize>,
 }
 
 struct Scan {
@@ -741,9 +726,293 @@ fn scan_templates(
                 .iter()
                 .map(|(_, hit, _)| (hit.x, hit.y, hit.width, hit.height))
                 .collect(),
+            template_indexes: hits.iter().map(|(index, _, _)| *index).collect(),
         }),
         miss,
     })
+}
+
+fn remembering(block: &ImageFindBlock, ctx: &RunContext) -> bool {
+    ctx.remember_positions_eligible && block.remember_multi_match_positions
+}
+
+fn can_store_positions(block: &ImageFindBlock, ctx: &RunContext) -> bool {
+    remembering(block, ctx)
+        && ctx.loop_number == 1
+        && ctx.active_block >= 0
+        && !ctx.has_remembered(ctx.active_block)
+}
+
+fn replay_remembered(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    match_work_ms: i64,
+    polls: i64,
+) -> Option<FindResult> {
+    if !remembering(block, ctx) {
+        return None;
+    }
+    let block_index = ctx.active_block;
+    if !ctx.has_remembered(block_index) {
+        if ctx.loop_number >= 2 {
+            return Some(remember_failure(
+                block.threshold,
+                "기억한 위치 없음 (첫 루프에서 감지되지 않음)",
+                polls,
+                match_work_ms,
+            ));
+        }
+        return None;
+    }
+    Some(replay_stored_hit(block, ctx, match_work_ms, polls))
+}
+
+fn replay_stored_hit(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    match_work_ms: i64,
+    polls: i64,
+) -> FindResult {
+    let block_index = ctx.active_block;
+    let total = ctx.remembered_count(block_index);
+    let hit_index = ctx.loop_number - 1;
+    let Some(hit) = (hit_index >= 0)
+        .then(|| ctx.remembered_at(block_index, hit_index as usize))
+        .flatten()
+    else {
+        let message = if total == 0 {
+            "기억한 위치 없음 (첫 루프에서 감지되지 않음)".into()
+        } else {
+            format!(
+                "기억한 위치 부족 (루프 {}, 저장 {total}개)",
+                ctx.loop_number
+            )
+        };
+        return remember_failure(block.threshold, message, polls, match_work_ms);
+    };
+    let Some(rect) = ctx
+        .target_frame
+        .and_then(|frame| resolve_percent(frame, &hit))
+    else {
+        return remember_failure(
+            block.threshold,
+            "기억한 위치를 해석하지 못함",
+            polls,
+            match_work_ms,
+        );
+    };
+    let (x, y, width, height) = rect;
+    let center = (i64::from(x + width / 2), i64::from(y + height / 2));
+    ctx.events.push(RunEvent::Progress {
+        index: ctx.active_block,
+        kind: ProgressKind::ImageFindSuccess,
+    });
+    let mut message = format!(
+        "루프 {} · 기억한 위치 · 일치도 {:.2} · ({},{})",
+        ctx.loop_number, hit.confidence, center.0, center.1
+    );
+    let file_name = std::path::Path::new(&hit.template_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !file_name.is_empty() {
+        message.push_str(&format!(" [{file_name}]"));
+    }
+    if total > 1 {
+        message.push_str(&format!(" [{}/{}]", hit_index + 1, total));
+    }
+    FindResult {
+        matched: true,
+        message,
+        detection_failed: false,
+        confidence: hit.confidence,
+        threshold: block.threshold,
+        point: Some(center),
+        screen_point: Some(center),
+        poll_attempts: polls,
+        match_duration_ms: match_work_ms,
+    }
+}
+
+fn remember_failure(
+    threshold: f64,
+    message: impl Into<String>,
+    polls: i64,
+    match_work_ms: i64,
+) -> FindResult {
+    FindResult {
+        matched: false,
+        message: message.into(),
+        detection_failed: false,
+        confidence: 0.0,
+        threshold,
+        point: None,
+        screen_point: None,
+        poll_attempts: polls,
+        match_duration_ms: match_work_ms,
+    }
+}
+
+fn finish_found(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    selected: SelectedMatch,
+    polls: i64,
+    match_work_ms: i64,
+) -> FindResult {
+    for rect in &selected.rects {
+        ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
+    }
+    ctx.events.push(RunEvent::Progress {
+        index: ctx.active_block,
+        kind: ProgressKind::ImageFindSuccess,
+    });
+    if let Some(replay) = replay_remembered(block, ctx, match_work_ms, polls) {
+        return replay;
+    }
+    FindResult {
+        matched: true,
+        message: selected.message,
+        detection_failed: false,
+        confidence: selected.confidence,
+        threshold: block.threshold,
+        point: Some(selected.point),
+        screen_point: Some(selected.point),
+        poll_attempts: polls,
+        match_duration_ms: match_work_ms,
+    }
+}
+
+fn remember_gray(
+    haystack: &GrayImage,
+    templates: &[GrayImage],
+    block: &ImageFindBlock,
+    options: &MatchOptions,
+    selected: &SelectedMatch,
+    ctx: &mut RunContext,
+) {
+    if !can_store_positions(block, ctx) {
+        return;
+    }
+    let Some(frame) = ctx.target_frame else {
+        return;
+    };
+    let mut hits = Vec::new();
+    for index in &selected.template_indexes {
+        let Some(template) = templates.get(*index) else {
+            continue;
+        };
+        let Ok(found) = find_all(haystack, template, options) else {
+            continue;
+        };
+        let path = block.templates.get(*index).cloned().unwrap_or_default();
+        for hit in found {
+            if let Some(stored) = percent_hit(frame, &hit, &path) {
+                push_unique(&mut hits, stored);
+            }
+        }
+    }
+    commit_remembered(ctx, hits);
+}
+
+fn remember_color(
+    haystack: &BgrImage,
+    templates: &[BgrImage],
+    block: &ImageFindBlock,
+    options: &MatchOptions,
+    selected: &SelectedMatch,
+    ctx: &mut RunContext,
+) {
+    if !can_store_positions(block, ctx) {
+        return;
+    }
+    let Some(frame) = ctx.target_frame else {
+        return;
+    };
+    let mut hits = Vec::new();
+    for index in &selected.template_indexes {
+        let Some(template) = templates.get(*index) else {
+            continue;
+        };
+        let Ok(mut found) = find_all_bgr(haystack, template, options) else {
+            continue;
+        };
+        let rules = color_rules(
+            &block.template_color_mode,
+            is_effectively_grayscale(template),
+        );
+        let mut peak = MatchHit::default();
+        apply_color_filter(haystack, &mut peak, &mut found, &rules);
+        let path = block.templates.get(*index).cloned().unwrap_or_default();
+        for hit in found {
+            if let Some(stored) = percent_hit(frame, &hit, &path) {
+                push_unique(&mut hits, stored);
+            }
+        }
+    }
+    commit_remembered(ctx, hits);
+}
+
+fn percent_hit(frame: TargetFrame, hit: &MatchHit, path: &str) -> Option<RememberedHit> {
+    if !hit.found || hit.width <= 0 || hit.height <= 0 || frame.width <= 0 || frame.height <= 0 {
+        return None;
+    }
+    let stored = RememberedHit {
+        x: f64::from(hit.x) * 100.0 / f64::from(frame.width),
+        y: f64::from(hit.y) * 100.0 / f64::from(frame.height),
+        width: f64::from(hit.width) * 100.0 / f64::from(frame.width),
+        height: f64::from(hit.height) * 100.0 / f64::from(frame.height),
+        confidence: hit.confidence,
+        template_path: path.to_string(),
+    };
+    (stored.width > 0.0 && stored.height > 0.0).then_some(stored)
+}
+
+fn push_unique(hits: &mut Vec<RememberedHit>, candidate: RememberedHit) {
+    let near = |left: f64, right: f64| (left - right).abs() < 0.05;
+    if hits.iter().any(|existing| {
+        near(existing.x, candidate.x)
+            && near(existing.y, candidate.y)
+            && near(existing.width, candidate.width)
+            && near(existing.height, candidate.height)
+    }) {
+        return;
+    }
+    hits.push(candidate);
+}
+
+fn commit_remembered(ctx: &mut RunContext, mut hits: Vec<RememberedHit>) {
+    if hits.is_empty() {
+        return;
+    }
+    hits.sort_by(|left, right| {
+        left.y
+            .total_cmp(&right.y)
+            .then_with(|| left.x.total_cmp(&right.x))
+    });
+    let count = hits.len();
+    ctx.set_remembered(ctx.active_block, hits);
+    ctx.log(format!("첫 루프 위치 {count}개 기억"));
+}
+
+fn resolve_percent(frame: TargetFrame, hit: &RememberedHit) -> Option<(i32, i32, i32, i32)> {
+    if frame.width <= 0 || frame.height <= 0 {
+        return None;
+    }
+    let x = hit.x.clamp(0.0, 100.0);
+    let y = hit.y.clamp(0.0, 100.0);
+    let width = hit.width.clamp(0.01, (100.0 - x).max(0.0));
+    let height = hit.height.clamp(0.01, (100.0 - y).max(0.0));
+    let origin_x = frame.x + (f64::from(frame.width) * x / 100.0).round() as i32;
+    let origin_y = frame.y + (f64::from(frame.height) * y / 100.0).round() as i32;
+    let resolved_width = (f64::from(frame.width) * width / 100.0).round() as i32;
+    let resolved_height = (f64::from(frame.height) * height / 100.0).round() as i32;
+    Some((
+        origin_x,
+        origin_y,
+        resolved_width.max(1),
+        resolved_height.max(1),
+    ))
 }
 
 fn try_select(
@@ -844,6 +1113,7 @@ fn scan_color(
                 .iter()
                 .map(|(_, hit, _)| (hit.x, hit.y, hit.width, hit.height))
                 .collect(),
+            template_indexes: hits.iter().map(|(index, _, _)| *index).collect(),
         }),
         miss,
     })

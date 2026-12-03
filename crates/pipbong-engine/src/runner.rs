@@ -1266,6 +1266,77 @@ mod tests {
         (needle, hay)
     }
 
+    #[test]
+    fn remembered_positions_replay_in_loop_order() {
+        let (needle, hay) = two_copies();
+        let mut block = image_block();
+        block.remember_multi_match_positions = true;
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.remember_positions_eligible = true;
+        ctx.target_frame = Some(crate::context::TargetFrame {
+            x: 100,
+            y: 50,
+            width: hay.width,
+            height: hay.height,
+        });
+        let mut pixels = finder(vec![needle], vec![hay]);
+
+        let first = run(&workflow, &mut ctx, &mut pixels);
+        assert!(first.success, "{}", first.message);
+        assert_eq!(first.message, "정상 완료");
+        assert_eq!(
+            finished_message(&ctx),
+            "루프 1 · 기억한 위치 · 일치도 1.00 · (126,56) [mark.png] [1/2]"
+        );
+        assert_eq!(ctx.last_match, (126, 56));
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(success_progresses(&ctx), 2);
+        assert!(ctx.events.iter().any(|event| matches!(
+            event,
+            RunEvent::Log(message) if message == "첫 루프 위치 2개 기억"
+        )));
+
+        ctx.events.clear();
+        ctx.loop_number = 2;
+        let second = run(&workflow, &mut ctx, &mut pixels);
+        assert!(second.success, "{}", second.message);
+        assert_eq!(
+            finished_message(&ctx),
+            "루프 2 · 기억한 위치 · 일치도 1.00 · (114,65) [mark.png] [2/2]"
+        );
+        assert_eq!(ctx.last_match, (114, 65));
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(success_progresses(&ctx), 1);
+
+        ctx.events.clear();
+        ctx.loop_number = 3;
+        let third = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!third.success);
+        assert_eq!(third.message, "기억한 위치 부족 (루프 3, 저장 2개)");
+        assert!(!ctx.detection_failed);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(success_progresses(&ctx), 0);
+    }
+
+    fn success_progresses(ctx: &RunContext) -> usize {
+        ctx.events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    RunEvent::Progress {
+                        kind: crate::context::ProgressKind::ImageFindSuccess,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
     fn finished_messages(ctx: &RunContext) -> Vec<String> {
         ctx.events
             .iter()

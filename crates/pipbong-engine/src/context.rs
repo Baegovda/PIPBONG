@@ -79,6 +79,13 @@ pub struct RunContext {
     pub poll_attempt: i64,
     pub trigger_monitor_block: i64,
     pub active_block: i64,
+    /// Workflow loop count for this session. The worker starts at 1 and adds one
+    /// before the next `run`, matching `ExecutionContext::runLoopNumber`.
+    pub loop_number: i64,
+    /// `Feature::roiCorrectionSessionEligible`: infinite repeat, trigger, or a
+    /// repeat count of at least two. Hold and a single repeat stay false.
+    pub remember_positions_eligible: bool,
+    pub target_frame: Option<TargetFrame>,
     pub pointer_visual: bool,
     pub has_target_window: bool,
     pub events: Vec<RunEvent>,
@@ -89,6 +96,27 @@ pub struct RunContext {
     return_counts: HashMap<i64, i64>,
     retry_counts: HashMap<i64, i64>,
     consumed_matches: Vec<(i32, i32, i32, i32)>,
+    remembered: HashMap<i64, Vec<RememberedHit>>,
+}
+
+/// Target-window frame in physical pixels. Remembered matches are stored as a
+/// percentage of this rectangle and resolved again on later loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetFrame {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RememberedHit {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) confidence: f64,
+    pub(crate) template_path: String,
 }
 
 impl Default for RunContext {
@@ -113,6 +141,9 @@ impl Default for RunContext {
             poll_attempt: 0,
             trigger_monitor_block: -1,
             active_block: -1,
+            loop_number: 1,
+            remember_positions_eligible: false,
+            target_frame: None,
             pointer_visual: false,
             has_target_window: false,
             events: Vec::new(),
@@ -123,6 +154,7 @@ impl Default for RunContext {
             return_counts: HashMap::new(),
             retry_counts: HashMap::new(),
             consumed_matches: Vec::new(),
+            remembered: HashMap::new(),
         }
     }
 }
@@ -159,6 +191,30 @@ impl RunContext {
 
     pub fn has_consumed_matches(&self) -> bool {
         !self.consumed_matches.is_empty()
+    }
+
+    pub(crate) fn has_remembered(&self, block_index: i64) -> bool {
+        self.remembered
+            .get(&block_index)
+            .is_some_and(|hits| !hits.is_empty())
+    }
+
+    pub(crate) fn remembered_count(&self, block_index: i64) -> usize {
+        self.remembered
+            .get(&block_index)
+            .map(|hits| hits.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn remembered_at(&self, block_index: i64, index: usize) -> Option<RememberedHit> {
+        self.remembered.get(&block_index)?.get(index).cloned()
+    }
+
+    pub(crate) fn set_remembered(&mut self, block_index: i64, hits: Vec<RememberedHit>) {
+        if block_index < 0 {
+            return;
+        }
+        self.remembered.insert(block_index, hits);
     }
 
     pub fn match_region_consumed(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
