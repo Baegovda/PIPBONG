@@ -84,7 +84,12 @@ pub struct RunContext {
     pub loop_number: i64,
     /// `Feature::roiCorrectionSessionEligible`: infinite repeat, trigger, or a
     /// repeat count of at least two. Hold and a single repeat stay false.
+    /// Shared by remembered positions and ROI correction.
     pub remember_positions_eligible: bool,
+    /// Feature-wide ROI correction. When true, every ImageFind block corrects
+    /// on loop 2+ and uses `feature_roi_expand_percent` instead of its own.
+    pub feature_roi_correction: bool,
+    pub feature_roi_expand_percent: i64,
     pub target_frame: Option<TargetFrame>,
     pub pointer_visual: bool,
     pub has_target_window: bool,
@@ -97,6 +102,17 @@ pub struct RunContext {
     retry_counts: HashMap<i64, i64>,
     consumed_matches: Vec<(i32, i32, i32, i32)>,
     remembered: HashMap<i64, Vec<RememberedHit>>,
+    corrected_rois: HashMap<i64, WindowPercent>,
+}
+
+/// Window-percent rectangle. ROI correction stores one of these per block and
+/// never writes it back to the block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowPercent {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Target-window frame in physical pixels. Remembered matches are stored as a
@@ -143,6 +159,8 @@ impl Default for RunContext {
             active_block: -1,
             loop_number: 1,
             remember_positions_eligible: false,
+            feature_roi_correction: false,
+            feature_roi_expand_percent: 110,
             target_frame: None,
             pointer_visual: false,
             has_target_window: false,
@@ -155,6 +173,7 @@ impl Default for RunContext {
             retry_counts: HashMap::new(),
             consumed_matches: Vec::new(),
             remembered: HashMap::new(),
+            corrected_rois: HashMap::new(),
         }
     }
 }
@@ -215,6 +234,17 @@ impl RunContext {
             return;
         }
         self.remembered.insert(block_index, hits);
+    }
+
+    pub(crate) fn corrected_roi(&self, block_index: i64) -> Option<WindowPercent> {
+        self.corrected_rois.get(&block_index).copied()
+    }
+
+    pub(crate) fn set_corrected_roi(&mut self, block_index: i64, region: WindowPercent) {
+        if block_index < 0 {
+            return;
+        }
+        self.corrected_rois.insert(block_index, region);
     }
 
     pub fn match_region_consumed(&self, x: i32, y: i32, width: i32, height: i32) -> bool {

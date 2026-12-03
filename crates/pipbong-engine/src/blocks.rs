@@ -5,7 +5,7 @@ use pipbong_vision::{
 };
 
 use crate::context::{
-    regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame,
+    regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame, WindowPercent,
 };
 use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
 
@@ -521,7 +521,11 @@ fn poll_image_find<P: Platform>(
         let mut best_point = None;
         let mut best_found = false;
         let mut matched: Option<SelectedMatch> = None;
-        if let Some(haystack) = haystack.as_ref().filter(|_| haystack_usable) {
+        let search = haystack
+            .as_ref()
+            .filter(|_| haystack_usable)
+            .and_then(|image| search_gray(image, block, ctx));
+        if let Some(haystack) = search.as_ref() {
             if let Ok(scan) =
                 scan_templates(haystack, &templates, block, &options, require_all, ctx)
             {
@@ -538,7 +542,7 @@ fn poll_image_find<P: Platform>(
         match_work_ms += (platform.now_ms() - started).max(0);
 
         if let Some(selected) = matched {
-            if let Some(image) = haystack.as_ref() {
+            if let Some(image) = search.as_ref() {
                 remember_gray(image, &templates, block, &options, &selected, ctx);
             }
             return finish_found(block, ctx, selected, polls, match_work_ms);
@@ -611,10 +615,11 @@ fn poll_color_image_find<P: Platform>(
         let mut best_point = None;
         let mut best_found = false;
         let mut matched = None;
-        if let Some(haystack) = haystack
+        let search = haystack
             .as_ref()
             .filter(|image| !image.pixels.is_empty() && !is_mostly_black_bgr(image))
-        {
+            .and_then(|image| search_color(image, block, ctx));
+        if let Some(haystack) = search.as_ref() {
             if let Ok(scan) = scan_color(haystack, &templates, block, &options, require_all, ctx) {
                 matched = scan.selected;
                 if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
@@ -860,6 +865,7 @@ fn finish_found(
     polls: i64,
     match_work_ms: i64,
 ) -> FindResult {
+    record_roi_correction(block, ctx, &selected);
     for rect in &selected.rects {
         ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
     }
@@ -881,6 +887,170 @@ fn finish_found(
         poll_attempts: polls,
         match_duration_ms: match_work_ms,
     }
+}
+
+fn roi_correction_active(block: &ImageFindBlock, ctx: &RunContext) -> bool {
+    ctx.remember_positions_eligible && (ctx.feature_roi_correction || block.roi_correction)
+}
+
+fn expand_percent_for(block: &ImageFindBlock, ctx: &RunContext) -> i64 {
+    if ctx.feature_roi_correction {
+        ctx.feature_roi_expand_percent
+    } else {
+        block.roi_correction_expand_percent
+    }
+}
+
+fn snap_expand_percent(percent: i64) -> i64 {
+    let percent = percent.clamp(50, 300);
+    ((percent + 2) / 5) * 5
+}
+
+/// Centered expansion. Does not clamp to the window; `resolve_percent` does
+/// that when the next loop turns the percent back into pixels.
+fn expand_window_percent(region: WindowPercent, expand_percent: i64) -> WindowPercent {
+    if region.width <= 0.0 || region.height <= 0.0 {
+        return region;
+    }
+    let ratio = snap_expand_percent(expand_percent) as f64 / 100.0;
+    let mut width = region.width * ratio;
+    let mut height = region.height * ratio;
+    if width < region.width + 0.01 {
+        width = region.width + 0.01;
+    }
+    if height < region.height + 0.01 {
+        height = region.height + 0.01;
+    }
+    let center_x = region.x + region.width / 2.0;
+    let center_y = region.y + region.height / 2.0;
+    WindowPercent {
+        x: center_x - width / 2.0,
+        y: center_y - height / 2.0,
+        width,
+        height,
+    }
+}
+
+fn record_roi_correction(block: &ImageFindBlock, ctx: &mut RunContext, selected: &SelectedMatch) {
+    if ctx.loop_number != 1 || !roi_correction_active(block, ctx) || ctx.active_block < 0 {
+        return;
+    }
+    let Some(&(x, y, width, height)) = selected.rects.first() else {
+        return;
+    };
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let Some(frame) = ctx.target_frame else {
+        return;
+    };
+    if frame.width <= 0 || frame.height <= 0 {
+        return;
+    }
+    let percent = WindowPercent {
+        x: f64::from(x) * 100.0 / f64::from(frame.width),
+        y: f64::from(y) * 100.0 / f64::from(frame.height),
+        width: f64::from(width) * 100.0 / f64::from(frame.width),
+        height: f64::from(height) * 100.0 / f64::from(frame.height),
+    };
+    if percent.width <= 0.0 || percent.height <= 0.0 {
+        return;
+    }
+    ctx.set_corrected_roi(
+        ctx.active_block,
+        expand_window_percent(percent, expand_percent_for(block, ctx)),
+    );
+}
+
+/// Loop 2+ searches only the stored window-percent rectangle. The crop is
+/// pasted back onto a blank copy of the full frame so match coordinates stay
+/// in the original image. `None` means the stored rectangle cannot be used,
+/// matching an empty custom-region capture.
+fn corrected_origin(block: &ImageFindBlock, ctx: &RunContext) -> Option<(i32, i32, i32, i32)> {
+    if ctx.loop_number < 2 || !roi_correction_active(block, ctx) {
+        return None;
+    }
+    let percent = ctx.corrected_roi(ctx.active_block)?;
+    let frame = ctx.target_frame?;
+    let stored = RememberedHit {
+        x: percent.x,
+        y: percent.y,
+        width: percent.width,
+        height: percent.height,
+        confidence: 0.0,
+        template_path: String::new(),
+    };
+    let (screen_x, screen_y, width, height) = resolve_percent(frame, &stored)?;
+    if width < 2 || height < 2 {
+        return Some((i32::MIN, 0, 0, 0));
+    }
+    Some((screen_x - frame.x, screen_y - frame.y, width, height))
+}
+
+fn search_gray(image: &GrayImage, block: &ImageFindBlock, ctx: &RunContext) -> Option<GrayImage> {
+    let Some((x, y, width, height)) = corrected_origin(block, ctx) else {
+        return Some(image.clone());
+    };
+    if x == i32::MIN {
+        return None;
+    }
+    let crop = crop_gray(image, x, y, width, height)?;
+    if is_mostly_black(&crop) {
+        return None;
+    }
+    let mut canvas = GrayImage::filled(image.width, image.height, 0).ok()?;
+    canvas.paste(&crop, x.max(0), y.max(0));
+    Some(canvas)
+}
+
+fn search_color(image: &BgrImage, block: &ImageFindBlock, ctx: &RunContext) -> Option<BgrImage> {
+    let Some((x, y, width, height)) = corrected_origin(block, ctx) else {
+        return Some(image.clone());
+    };
+    if x == i32::MIN {
+        return None;
+    }
+    let crop = crop_bgr(image, x, y, width, height)?;
+    if is_mostly_black_bgr(&crop) {
+        return None;
+    }
+    let mut canvas = BgrImage::filled(image.width, image.height, 0, 0, 0).ok()?;
+    canvas.paste(&crop, x.max(0), y.max(0));
+    Some(canvas)
+}
+
+fn crop_gray(image: &GrayImage, x: i32, y: i32, width: i32, height: i32) -> Option<GrayImage> {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + width).min(image.width);
+    let y1 = (y + height).min(image.height);
+    if x1 - x0 < 2 || y1 - y0 < 2 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for row in y0..y1 {
+        let start = (row * image.width + x0) as usize;
+        let end = (row * image.width + x1) as usize;
+        pixels.extend_from_slice(&image.pixels[start..end]);
+    }
+    GrayImage::new(x1 - x0, y1 - y0, pixels).ok()
+}
+
+fn crop_bgr(image: &BgrImage, x: i32, y: i32, width: i32, height: i32) -> Option<BgrImage> {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + width).min(image.width);
+    let y1 = (y + height).min(image.height);
+    if x1 - x0 < 2 || y1 - y0 < 2 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3) as usize);
+    for row in y0..y1 {
+        let start = ((row * image.width + x0) * 3) as usize;
+        let end = ((row * image.width + x1) * 3) as usize;
+        pixels.extend_from_slice(&image.pixels[start..end]);
+    }
+    BgrImage::new(x1 - x0, y1 - y0, pixels).ok()
 }
 
 fn remember_gray(

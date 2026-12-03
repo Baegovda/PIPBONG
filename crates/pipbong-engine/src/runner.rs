@@ -1337,6 +1337,83 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn roi_correction_keeps_later_loops_inside_the_first_hit() {
+        let (needle, first_hay) = pattern();
+        let mut moved = GrayImage::filled(first_hay.width, first_hay.height, 20).expect("moved");
+        moved.paste(&needle, 28, 20);
+        let mut block = image_block();
+        block.roi_correction = true;
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.remember_positions_eligible = true;
+        ctx.max_miss_attempts = 1;
+        ctx.target_frame = Some(crate::context::TargetFrame {
+            x: 0,
+            y: 0,
+            width: first_hay.width,
+            height: first_hay.height,
+        });
+        let mut pixels = finder(
+            vec![needle.clone()],
+            vec![first_hay.clone(), first_hay.clone(), moved.clone()],
+        );
+
+        let first = run(&workflow, &mut ctx, &mut pixels);
+        assert!(first.success, "{}", first.message);
+        assert_eq!(ctx.last_match, (14, 7));
+
+        ctx.events.clear();
+        ctx.loop_number = 2;
+        let second = run(&workflow, &mut ctx, &mut pixels);
+        assert!(second.success, "{}", second.message);
+        assert_eq!(
+            finished_message(&ctx),
+            "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]"
+        );
+        assert_eq!(ctx.last_match, (14, 7));
+
+        ctx.events.clear();
+        ctx.loop_number = 3;
+        let third = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!third.success);
+        assert_eq!(third.message, "화면에서 찾지 못함");
+        assert!(ctx.detection_failed);
+        assert_eq!(pixels.captures, 3);
+
+        let mut open = RunContext::default();
+        open.max_miss_attempts = 1;
+        open.target_frame = ctx.target_frame;
+        let found = run(
+            &workflow,
+            &mut open,
+            &mut finder(vec![needle.clone()], vec![moved.clone()]),
+        );
+        assert!(found.success, "{}", found.message);
+        assert_eq!(open.last_match, (32, 23));
+
+        let mut global_block = image_block();
+        global_block.roi_correction = false;
+        let global_workflow = Workflow {
+            blocks: vec![Block::ImageFind(global_block)],
+            loop_regions: Vec::new(),
+        };
+        let mut global = RunContext::default();
+        global.remember_positions_eligible = true;
+        global.feature_roi_correction = true;
+        global.max_miss_attempts = 1;
+        global.target_frame = ctx.target_frame;
+        let mut global_pixels = finder(vec![needle], vec![first_hay, moved]);
+        assert!(run(&global_workflow, &mut global, &mut global_pixels).success);
+        global.loop_number = 2;
+        let hidden = run(&global_workflow, &mut global, &mut global_pixels);
+        assert!(!hidden.success);
+        assert_eq!(hidden.message, "화면에서 찾지 못함");
+    }
+
     fn finished_messages(ctx: &RunContext) -> Vec<String> {
         ctx.events
             .iter()
