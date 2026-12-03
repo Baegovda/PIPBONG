@@ -27,7 +27,10 @@ struct FailureResolution {
 }
 
 pub fn run<P: Platform>(workflow: &Workflow, ctx: &mut RunContext, platform: &mut P) -> RunResult {
-    ctx.clear_consumed_matches();
+    // A primed trigger action keeps the monitor's used rectangles and last match.
+    if ctx.image_find_primed_block < 0 {
+        ctx.clear_consumed_matches();
+    }
     if ctx.trigger_monitor_block >= 0 {
         return execute_single(workflow, ctx.trigger_monitor_block, ctx, platform);
     }
@@ -1335,6 +1338,72 @@ mod tests {
                 )
             })
             .count()
+    }
+
+    #[test]
+    fn primed_trigger_reuses_the_monitor_match() {
+        let (needle, hay) = pattern();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.has_last_match = true;
+        ctx.last_match = (80, 80);
+        ctx.last_match_confidence = 0.95;
+        ctx.last_match_threshold = 0.85;
+        ctx.image_find_primed_block = 0;
+        ctx.consume_match(1, 1, 4, 4);
+        let mut pixels = finder(vec![needle.clone()], vec![hay.clone()]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success, "{}", result.message);
+        assert_eq!(finished_message(&ctx), "트리거 조건 충족");
+        assert_eq!(finished_attempts(&ctx), -1);
+        assert_eq!(pixels.captures, 0);
+        assert_eq!(ctx.last_match, (80, 80));
+        assert!((ctx.last_match_confidence - 0.95).abs() < 1e-9);
+        assert_eq!(ctx.image_find_primed_block, -1);
+        assert!(ctx.match_region_consumed(1, 1, 4, 4));
+        assert!(ctx.events.iter().any(|event| matches!(
+            event,
+            RunEvent::Progress {
+                kind: crate::context::ProgressKind::ImageFindSuccess,
+                ..
+            }
+        )));
+
+        let mut ctx = RunContext::default();
+        ctx.image_find_primed_block = 0;
+        let mut pixels = finder(vec![needle.clone()], vec![hay.clone()]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success, "{}", result.message);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(ctx.image_find_primed_block, -1);
+        assert!(ctx.events.iter().any(|event| matches!(
+            event,
+            RunEvent::Log(message) if message == "트리거 매칭 재시도"
+        )));
+
+        let mut ctx = RunContext::default();
+        ctx.image_find_primed_block = 3;
+        let mut pixels = finder(vec![needle], vec![hay]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success, "{}", result.message);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(ctx.image_find_primed_block, 3);
+
+        let empty = Workflow {
+            blocks: vec![Block::ImageFind(ImageFindBlock::default())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.has_last_match = true;
+        ctx.last_match = (1, 1);
+        ctx.image_find_primed_block = 0;
+        let result = run(&empty, &mut ctx, &mut finder(Vec::new(), Vec::new()));
+        assert!(!result.success);
+        assert_eq!(result.message, "템플릿이 없습니다");
+        assert_eq!(ctx.image_find_primed_block, 0);
     }
 
     #[test]

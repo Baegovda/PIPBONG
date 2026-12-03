@@ -3,7 +3,7 @@
 //! Supplied gray or BGR pixels are matched with `pipbong-vision`.
 //! A later search skips an already used hit only when another distinct copy exists.
 //! Color templates reject a grayscale region; Grayscale mode rejects a saturated one.
-//! When position memory is enabled, loop 1 stores every distinct hit as a percentage of the target frame and later loops replay that list without another capture. ROI correction keeps later loops inside the expanded first-match rectangle.
+//! When position memory is enabled, loop 1 stores every distinct hit as a percentage of the target frame and later loops replay that list without another capture. ROI correction keeps later loops inside the expanded first-match rectangle. A primed trigger action reuses the monitor match without another capture.
 
 mod blocks;
 mod context;

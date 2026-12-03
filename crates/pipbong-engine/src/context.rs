@@ -78,6 +78,8 @@ pub struct RunContext {
     pub max_miss_attempts: i64,
     pub poll_attempt: i64,
     pub trigger_monitor_block: i64,
+    /// Monitor block index whose last match the trigger action reuses. `-1` means none.
+    pub image_find_primed_block: i64,
     pub active_block: i64,
     /// Workflow loop count for this session. The worker starts at 1 and adds one
     /// before the next `run`, matching `ExecutionContext::runLoopNumber`.
@@ -156,6 +158,7 @@ impl Default for RunContext {
             max_miss_attempts: 0,
             poll_attempt: 0,
             trigger_monitor_block: -1,
+            image_find_primed_block: -1,
             active_block: -1,
             loop_number: 1,
             remember_positions_eligible: false,

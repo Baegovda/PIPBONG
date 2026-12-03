@@ -408,6 +408,10 @@ fn execute_image_find<P: Platform>(
 ) -> BlockOutcome {
     let found = if let Some(sources) = platform.image_find_sources(block) {
         poll_image_find(block, ctx, platform, sources)
+    } else if block.templates.is_empty() {
+        platform.find(block, ctx)
+    } else if let Some(found) = primed_match(ctx) {
+        found
     } else {
         platform.find(block, ctx)
     };
@@ -473,12 +477,21 @@ fn poll_image_find<P: Platform>(
             return plain_find_failure(message, block.threshold);
         }
         ImageFindSources::Color(images) => {
+            if images.is_empty() {
+                return plain_find_failure("템플릿이 없습니다", block.threshold);
+            }
+            if let Some(found) = primed_match(ctx) {
+                return found;
+            }
             return poll_color_image_find(block, ctx, platform, images);
         }
         ImageFindSources::Ready(images) => images,
     };
     if templates.is_empty() {
         return plain_find_failure("템플릿이 없습니다", block.threshold);
+    }
+    if let Some(found) = primed_match(ctx) {
+        return found;
     }
 
     let options = MatchOptions {
@@ -1559,6 +1572,34 @@ fn template_file_name(block: &ImageFindBlock, index: usize) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// Trigger action reuses the monitor match once. The flag is consumed only when
+/// it names the block now running. No last match falls through to a real search.
+fn primed_match(ctx: &mut RunContext) -> Option<FindResult> {
+    if ctx.image_find_primed_block < 0 || ctx.image_find_primed_block != ctx.active_block {
+        return None;
+    }
+    ctx.image_find_primed_block = -1;
+    if !ctx.has_last_match {
+        ctx.log("트리거 매칭 재시도");
+        return None;
+    }
+    ctx.events.push(RunEvent::Progress {
+        index: ctx.active_block,
+        kind: ProgressKind::ImageFindSuccess,
+    });
+    Some(FindResult {
+        matched: true,
+        message: "트리거 조건 충족".into(),
+        detection_failed: false,
+        confidence: ctx.last_match_confidence,
+        threshold: ctx.last_match_threshold,
+        point: Some(ctx.last_match),
+        screen_point: ctx.has_screen_point.then_some(ctx.screen_point),
+        poll_attempts: -1,
+        match_duration_ms: -1,
+    })
 }
 
 fn plain_find_failure(message: impl Into<String>, threshold: f64) -> FindResult {
