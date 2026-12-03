@@ -2526,6 +2526,7 @@ mod tests {
         deny_scoped_polls: i32,
         deny_monitor_polls: i32,
         capture_frame: Option<(i32, i32)>,
+        capture_set: Option<crate::capture::ImageFindCaptureSet<GrayImage>>,
     }
 
     impl Platform for Pixels {
@@ -2571,11 +2572,18 @@ mod tests {
             _block: &ImageFindBlock,
             ctx: &mut RunContext,
         ) -> Option<GrayImage> {
-            self.captures += 1;
-            if self.stop_on_capture == Some(self.captures) {
-                ctx.stop = true;
-            }
+            self.note_capture(ctx);
             self.frames.pop_front()
+        }
+
+        fn capture_image_find_set(
+            &mut self,
+            _block: &ImageFindBlock,
+            ctx: &mut RunContext,
+        ) -> Option<crate::capture::ImageFindCaptureSet<GrayImage>> {
+            let set = self.capture_set.clone()?;
+            self.note_capture(ctx);
+            Some(set)
         }
     }
 
@@ -2601,6 +2609,16 @@ mod tests {
             deny_scoped_polls: 0,
             deny_monitor_polls: 0,
             capture_frame: None,
+            capture_set: None,
+        }
+    }
+
+    impl Pixels {
+        fn note_capture(&mut self, ctx: &mut RunContext) {
+            self.captures += 1;
+            if self.stop_on_capture == Some(self.captures) {
+                ctx.stop = true;
+            }
         }
     }
 
@@ -3259,6 +3277,34 @@ mod tests {
         assert!(found.success, "{}", found.message);
         assert!(ctx.has_last_match);
         assert!((ctx.last_match_confidence - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_black_screen_copy_falls_through_to_the_full_screen_crop() {
+        let (needle, hay) = pattern();
+        let black = GrayImage::filled(40, 30, 0).expect("black");
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let mut pixels = finder(vec![needle], Vec::new());
+        pixels.capture_set = Some(crate::capture::ImageFindCaptureSet::TargetWindow(
+            crate::capture::TargetWindowCapture {
+                has_window: true,
+                run_without_target: false,
+                mode: crate::capture::ImageFindCaptureMode::Hybrid,
+                full_screen: None,
+                screen_bitblt: Some(black.clone()),
+                full_screen_crop: Some(hay),
+                window: Some(black),
+            },
+        ));
+        let found = run(&workflow, &mut ctx, &mut pixels);
+        assert!(found.success, "{}", found.message);
+        assert!(ctx.has_last_match);
+        assert_eq!(pixels.captures, 1);
     }
 
     #[test]

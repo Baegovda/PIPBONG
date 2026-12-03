@@ -1,6 +1,7 @@
 use pipbong_model::{ImageFindBlock, KeyPressBlock};
 use pipbong_vision::{BgrImage, GrayImage};
 
+use crate::capture::ImageFindCaptureSet;
 use crate::context::RunContext;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,11 +255,29 @@ pub trait Platform {
         None
     }
 
+    /// Ordered capture attempts. `None` keeps [`Self::capture_image_find`].
+    fn capture_image_find_set(
+        &mut self,
+        _block: &ImageFindBlock,
+        _ctx: &mut RunContext,
+    ) -> Option<ImageFindCaptureSet<GrayImage>> {
+        None
+    }
+
     fn capture_color_image_find(
         &mut self,
         _block: &ImageFindBlock,
         _ctx: &mut RunContext,
     ) -> Option<BgrImage> {
+        None
+    }
+
+    /// Ordered color capture attempts. `None` keeps [`Self::capture_color_image_find`].
+    fn capture_color_image_find_set(
+        &mut self,
+        _block: &ImageFindBlock,
+        _ctx: &mut RunContext,
+    ) -> Option<ImageFindCaptureSet<BgrImage>> {
         None
     }
 

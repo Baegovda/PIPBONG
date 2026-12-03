@@ -1197,6 +1197,28 @@ fn capture_scaled_options<P: Platform>(
         .collect()
 }
 
+fn captured_gray<P: Platform>(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> Option<GrayImage> {
+    if let Some(set) = platform.capture_image_find_set(block, ctx) {
+        return crate::capture::select_image_find_capture(&set, is_mostly_black);
+    }
+    platform.capture_image_find(block, ctx)
+}
+
+fn captured_color<P: Platform>(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> Option<BgrImage> {
+    if let Some(set) = platform.capture_color_image_find_set(block, ctx) {
+        return crate::capture::select_image_find_capture(&set, is_mostly_black_bgr);
+    }
+    platform.capture_color_image_find(block, ctx)
+}
+
 fn poll_image_find<P: Platform>(
     block: &ImageFindBlock,
     ctx: &mut RunContext,
@@ -1259,7 +1281,7 @@ fn poll_image_find<P: Platform>(
         }
 
         let started = platform.now_ms();
-        let haystack = platform.capture_image_find(block, ctx);
+        let haystack = captured_gray(block, ctx, platform);
         if ctx.stop {
             match_work_ms += (platform.now_ms() - started).max(0);
             return stopped_find(block.threshold, polls, match_work_ms);
@@ -1423,7 +1445,7 @@ fn poll_color_image_find<P: Platform>(
             return stopped_find(block.threshold, polls, match_work_ms);
         }
         let started = platform.now_ms();
-        let haystack = platform.capture_color_image_find(block, ctx);
+        let haystack = captured_color(block, ctx, platform);
         if ctx.stop {
             match_work_ms += (platform.now_ms() - started).max(0);
             return stopped_find(block.threshold, polls, match_work_ms);
