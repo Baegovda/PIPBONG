@@ -3,9 +3,11 @@
 //! A foreground profile is chosen by the visible window root, then the process path, then a title that is not already owned by another profile. An empty stored path can be filled from that window, and this app or the shell stays on the default profile.
 //! A changed window waits until it stays still. Watching, a held Alt key, or a window being dragged only remembers the profile. This app and the task switcher do not change it.
 //! A held hotkey keeps running while the hook still remembers the press. One missed key reading only starts a short recheck, and that recheck is the only path that ends the hold.
+//! The same enabled hotkeys are not registered again. A hold key is watched for press and release, every other keyboard key toggles, and a mouse button stays on the mouse hook.
 
 mod foreground;
 mod hotkey_latch;
+mod hotkey_sync;
 mod invariants;
 mod mt19937;
 mod profile_foreground;
@@ -22,6 +24,10 @@ pub use hotkey_latch::{
     is_mouse_virtual_key, HookResult, HotkeyBinding, HotkeyLatch, LatchEffect, PhysicalKeys,
     ReconcileResult, HOLD_RECHECK_ATTEMPTS, HOLD_RECHECK_MS, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     VK_XBUTTON1, VK_XBUTTON2,
+};
+pub use hotkey_sync::{
+    hotkey_fingerprint, sync_hotkeys, FallbackHotkey, HookPorts, HotkeyRegistration, HotkeySource,
+    HotkeySync, RegistrationFailure, ACCESS_DENIED,
 };
 pub use profile_foreground::{
     heal_profile_bindings, profile_id_for_foreground_hwnd, profile_id_for_process_path,
