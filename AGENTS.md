@@ -2033,6 +2033,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version
 
 ## [Unreleased]
 
+### Added
+
+- Rust workspace (`Cargo.toml`, `crates/pipbong-policy`, `crates/pipbong-model`) ports `SessionRunPolicy` (including the exhaustive/fuzz invariants and libstdc++ `mt19937` fuzz stream) and `FeatureGroupMutation` / feature moves. `cargo test` is the parity check. The Windows app is still the C++ build; this is not a product cutover.
+
 ## [0.8.402] - 2026-11-10
 
 - PowerShell scripts containing non-ASCII text declare UTF-8 with BOM so Windows PowerShell on English CI runners does not misparse punctuation before the build.

@@ -1,0 +1,9 @@
+[package]
+name = "pipbong-model"
+version = "0.1.0"
+edition = "2021"
+description = "PIPBONG feature-group model ported from FeatureGroupMutation"
+license = "LicenseRef-proprietary"
+publish = false
+
+[dependencies]
