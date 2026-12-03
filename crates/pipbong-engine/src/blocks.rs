@@ -538,32 +538,85 @@ fn poll_image_find<P: Platform>(
         let mut best_point = None;
         let mut best_found = false;
         let mut matched: Option<SelectedMatch> = None;
-        let search = haystack
-            .as_ref()
-            .filter(|_| haystack_usable)
-            .and_then(|image| search_gray(image, block, ctx));
-        if let Some(haystack) = search.as_ref() {
-            if let Ok(scan) =
-                scan_templates(haystack, &templates, block, &options, require_all, ctx)
-            {
-                matched = scan.selected;
-                if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
-                    best_found = peak.found;
-                    best_confidence = if peak.found { peak.confidence } else { 0.0 };
-                    if peak.found {
-                        best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+        let mut view_image: Option<GrayImage> = None;
+        let mut view_size = (0i32, 0i32);
+        let mut physical_origin = None;
+        let mut view_offset = (0i32, 0i32);
+        if let Some(image) = haystack.as_ref().filter(|_| haystack_usable) {
+            if let Some(crops) = custom_crops(block, ctx) {
+                for crop in crops {
+                    let Some(view) = crop_gray(image, crop.x, crop.y, crop.width, crop.height)
+                    else {
+                        continue;
+                    };
+                    if is_mostly_black(&view) {
+                        continue;
                     }
+                    let Ok(scan) =
+                        scan_templates(&view, &templates, block, &options, require_all, ctx)
+                    else {
+                        continue;
+                    };
+                    if scan.selected.is_some() {
+                        matched = scan.selected;
+                        view_size = (view.width, view.height);
+                        physical_origin = Some(crop.physical);
+                        view_offset = (crop.x, crop.y);
+                        view_image = Some(view);
+                        break;
+                    }
+                    if let Some(peak) = scan.miss.filter(|peak| peak.found) {
+                        if !best_found || peak.confidence > best_confidence {
+                            best_found = true;
+                            best_confidence = peak.confidence;
+                            best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                            view_size = (view.width, view.height);
+                            physical_origin = Some(crop.physical);
+                        }
+                    }
+                }
+            } else if let Some(view) = search_gray(image, block, ctx) {
+                if let Ok(scan) =
+                    scan_templates(&view, &templates, block, &options, require_all, ctx)
+                {
+                    matched = scan.selected;
+                    if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
+                        best_found = peak.found;
+                        best_confidence = if peak.found { peak.confidence } else { 0.0 };
+                        if peak.found {
+                            best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                        }
+                    }
+                    view_size = (view.width, view.height);
+                    view_image = Some(view);
                 }
             }
         }
         match_work_ms += (platform.now_ms() - started).max(0);
 
         if let Some(selected) = matched {
-            let (hay_w, hay_h) = image_size(search.as_ref());
-            if let Some(image) = search.as_ref() {
-                remember_gray(image, &templates, block, &options, &selected, ctx);
+            if let Some(image) = view_image.as_ref() {
+                remember_gray(
+                    image,
+                    &templates,
+                    block,
+                    &options,
+                    &selected,
+                    ctx,
+                    view_offset,
+                );
             }
-            return finish_found(block, ctx, selected, polls, match_work_ms, hay_w, hay_h);
+            return finish_found(
+                block,
+                ctx,
+                selected,
+                polls,
+                match_work_ms,
+                view_size.0,
+                view_size.1,
+                physical_origin,
+                view_offset,
+            );
         }
 
         ctx.events.push(RunEvent::Progress {
@@ -571,14 +624,21 @@ fn poll_image_find<P: Platform>(
             kind: ProgressKind::ImageFindMiss,
         });
         if miss_limit_reached(max_misses, &mut misses) {
-            let (hay_w, hay_h) = image_size(search.as_ref());
             return FindResult {
                 matched: false,
                 message: "화면에서 찾지 못함".into(),
                 detection_failed: true,
                 confidence: best_confidence,
                 threshold: block.threshold,
-                point: attempt_point(block, ctx, best_found, best_point, hay_w, hay_h),
+                point: attempt_point(
+                    block,
+                    ctx,
+                    best_found,
+                    best_point,
+                    view_size.0,
+                    view_size.1,
+                    physical_origin,
+                ),
                 screen_point: None,
                 poll_attempts: polls,
                 match_duration_ms: match_work_ms,
@@ -637,43 +697,110 @@ fn poll_color_image_find<P: Platform>(
         let mut best_point = None;
         let mut best_found = false;
         let mut matched = None;
-        let search = haystack
+        let mut view_image: Option<BgrImage> = None;
+        let mut remember_full = false;
+        let mut view_size = (0i32, 0i32);
+        let mut physical_origin = None;
+        let mut view_offset = (0i32, 0i32);
+        if let Some(image) = haystack
             .as_ref()
             .filter(|image| !image.pixels.is_empty() && !is_mostly_black_bgr(image))
-            .and_then(|image| search_color(image, block, ctx));
-        if let Some(haystack) = search.as_ref() {
-            if let Ok(scan) = scan_color(haystack, &templates, block, &options, require_all, ctx) {
-                matched = scan.selected;
-                if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
-                    best_found = peak.found;
-                    best_confidence = if peak.found { peak.confidence } else { 0.0 };
-                    if peak.found {
-                        best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+        {
+            if let Some(crops) = custom_crops(block, ctx) {
+                for crop in crops {
+                    let Some(view) = crop_bgr(image, crop.x, crop.y, crop.width, crop.height)
+                    else {
+                        continue;
+                    };
+                    if is_mostly_black_bgr(&view) {
+                        continue;
                     }
+                    let Ok(scan) = scan_color(&view, &templates, block, &options, require_all, ctx)
+                    else {
+                        continue;
+                    };
+                    if scan.selected.is_some() {
+                        matched = scan.selected;
+                        view_size = (view.width, view.height);
+                        physical_origin = Some(crop.physical);
+                        view_offset = (crop.x, crop.y);
+                        view_image = Some(view);
+                        break;
+                    }
+                    if let Some(peak) = scan.miss.filter(|peak| peak.found) {
+                        if !best_found || peak.confidence > best_confidence {
+                            best_found = true;
+                            best_confidence = peak.confidence;
+                            best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                            view_size = (view.width, view.height);
+                            physical_origin = Some(crop.physical);
+                        }
+                    }
+                }
+            } else if let Some(view) = search_color(image, block, ctx) {
+                if let Ok(scan) = scan_color(&view, &templates, block, &options, require_all, ctx) {
+                    matched = scan.selected;
+                    if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
+                        best_found = peak.found;
+                        best_confidence = if peak.found { peak.confidence } else { 0.0 };
+                        if peak.found {
+                            best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                        }
+                    }
+                    view_size = (view.width, view.height);
+                    remember_full = true;
                 }
             }
         }
         match_work_ms += (platform.now_ms() - started).max(0);
         if let Some(selected) = matched {
-            let (hay_w, hay_h) = image_size(search.as_ref());
-            if let Some(image) = haystack.as_ref() {
-                remember_color(image, &templates, block, &options, &selected, ctx);
+            if let Some(image) = view_image.as_ref() {
+                remember_color(
+                    image,
+                    &templates,
+                    block,
+                    &options,
+                    &selected,
+                    ctx,
+                    view_offset,
+                );
+            } else if remember_full {
+                if let Some(image) = haystack.as_ref() {
+                    remember_color(image, &templates, block, &options, &selected, ctx, (0, 0));
+                }
             }
-            return finish_found(block, ctx, selected, polls, match_work_ms, hay_w, hay_h);
+            return finish_found(
+                block,
+                ctx,
+                selected,
+                polls,
+                match_work_ms,
+                view_size.0,
+                view_size.1,
+                physical_origin,
+                view_offset,
+            );
         }
         ctx.events.push(RunEvent::Progress {
             index: ctx.active_block,
             kind: ProgressKind::ImageFindMiss,
         });
         if miss_limit_reached(max_misses, &mut misses) {
-            let (hay_w, hay_h) = image_size(search.as_ref());
             return FindResult {
                 matched: false,
                 message: "화면에서 찾지 못함".into(),
                 detection_failed: true,
                 confidence: best_confidence,
                 threshold: block.threshold,
-                point: attempt_point(block, ctx, best_found, best_point, hay_w, hay_h),
+                point: attempt_point(
+                    block,
+                    ctx,
+                    best_found,
+                    best_point,
+                    view_size.0,
+                    view_size.1,
+                    physical_origin,
+                ),
                 screen_point: None,
                 poll_attempts: polls,
                 match_duration_ms: match_work_ms,
@@ -891,8 +1018,10 @@ fn finish_found(
     match_work_ms: i64,
     hay_w: i32,
     hay_h: i32,
+    physical_origin: Option<(i32, i32)>,
+    view_offset: (i32, i32),
 ) -> FindResult {
-    record_roi_correction(block, ctx, &selected);
+    record_roi_correction(block, ctx, &selected, view_offset);
     for rect in &selected.rects {
         ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
     }
@@ -903,7 +1032,7 @@ fn finish_found(
     if let Some(replay) = replay_remembered(block, ctx, match_work_ms, polls) {
         return replay;
     }
-    let mapped = map_center(block, ctx, selected.point, hay_w, hay_h);
+    let mapped = map_center(block, ctx, selected.point, hay_w, hay_h, physical_origin);
     FindResult {
         matched: true,
         message: selected.message,
@@ -922,26 +1051,6 @@ struct MappedPoint {
     screen: (i64, i64),
 }
 
-fn image_size<T: ImageExtent>(image: Option<&T>) -> (i32, i32) {
-    image.map(ImageExtent::extent).unwrap_or((0, 0))
-}
-
-trait ImageExtent {
-    fn extent(&self) -> (i32, i32);
-}
-
-impl ImageExtent for GrayImage {
-    fn extent(&self) -> (i32, i32) {
-        (self.width, self.height)
-    }
-}
-
-impl ImageExtent for BgrImage {
-    fn extent(&self) -> (i32, i32) {
-        (self.width, self.height)
-    }
-}
-
 fn attempt_point(
     block: &ImageFindBlock,
     ctx: &RunContext,
@@ -949,11 +1058,12 @@ fn attempt_point(
     point: Option<(i64, i64)>,
     hay_w: i32,
     hay_h: i32,
+    physical_origin: Option<(i32, i32)>,
 ) -> Option<(i64, i64)> {
     if !found {
         return None;
     }
-    point.map(|point| map_center(block, ctx, point, hay_w, hay_h).click)
+    point.map(|point| map_center(block, ctx, point, hay_w, hay_h, physical_origin).click)
 }
 
 fn map_center(
@@ -962,7 +1072,24 @@ fn map_center(
     center: (i64, i64),
     hay_w: i32,
     hay_h: i32,
+    physical_origin: Option<(i32, i32)>,
 ) -> MappedPoint {
+    if let Some((origin_x, origin_y)) = physical_origin {
+        let Some(metrics) = ctx.window_metrics else {
+            return MappedPoint {
+                click: center,
+                screen: center,
+            };
+        };
+        let screen = (
+            i64::from(origin_x) + center.0,
+            i64::from(origin_y) + center.1,
+        );
+        return MappedPoint {
+            click: screen_to_client_metrics(metrics, screen),
+            screen,
+        };
+    }
     let Some(metrics) = ctx.window_metrics else {
         return MappedPoint {
             click: center,
@@ -1087,13 +1214,20 @@ fn expand_window_percent(region: WindowPercent, expand_percent: i64) -> WindowPe
     }
 }
 
-fn record_roi_correction(block: &ImageFindBlock, ctx: &mut RunContext, selected: &SelectedMatch) {
+fn record_roi_correction(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    selected: &SelectedMatch,
+    view_offset: (i32, i32),
+) {
     if ctx.loop_number != 1 || !roi_correction_active(block, ctx) || ctx.active_block < 0 {
         return;
     }
     let Some(&(x, y, width, height)) = selected.rects.first() else {
         return;
     };
+    let x = x + view_offset.0;
+    let y = y + view_offset.1;
     if width <= 0 || height <= 0 {
         return;
     }
@@ -1141,6 +1275,76 @@ fn corrected_origin(block: &ImageFindBlock, ctx: &RunContext) -> Option<(i32, i3
         return Some((i32::MIN, 0, 0, 0));
     }
     Some((screen_x - frame.x, screen_y - frame.y, width, height))
+}
+
+struct CropBox {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    physical: (i32, i32),
+}
+
+/// Resolved custom search rectangles, in list order. `None` means the whole
+/// captured image: no usable percent, no target frame, or ROI correction
+/// already chose the search image.
+fn custom_crops(block: &ImageFindBlock, ctx: &RunContext) -> Option<Vec<CropBox>> {
+    if corrected_origin(block, ctx).is_some() {
+        return None;
+    }
+    let frame = ctx.target_frame?;
+    let mut percents = Vec::new();
+    if block.search_area == "ScreenPercent"
+        && block.percent_region.width > 0.0
+        && block.percent_region.height > 0.0
+    {
+        percents.push((
+            block.percent_region.x,
+            block.percent_region.y,
+            block.percent_region.width,
+            block.percent_region.height,
+        ));
+    } else {
+        for region in &block.custom_regions {
+            if region.width > 0.0 && region.height > 0.0 {
+                percents.push((region.x, region.y, region.width, region.height));
+            }
+        }
+    }
+    if percents.is_empty() {
+        return None;
+    }
+    let mut crops = Vec::new();
+    for (x, y, width, height) in percents {
+        let hit = RememberedHit {
+            x,
+            y,
+            width,
+            height,
+            confidence: 0.0,
+            template_path: String::new(),
+        };
+        let Some((physical_x, physical_y, resolved_width, resolved_height)) =
+            resolve_percent(frame, &hit)
+        else {
+            continue;
+        };
+        if resolved_width < 2 || resolved_height < 2 {
+            continue;
+        }
+        crops.push(CropBox {
+            x: physical_x - frame.x,
+            y: physical_y - frame.y,
+            width: resolved_width,
+            height: resolved_height,
+            physical: (physical_x, physical_y),
+        });
+    }
+    if crops.is_empty() {
+        None
+    } else {
+        Some(crops)
+    }
 }
 
 fn search_gray(image: &GrayImage, block: &ImageFindBlock, ctx: &RunContext) -> Option<GrayImage> {
@@ -1216,6 +1420,7 @@ fn remember_gray(
     options: &MatchOptions,
     selected: &SelectedMatch,
     ctx: &mut RunContext,
+    view_offset: (i32, i32),
 ) {
     if !can_store_positions(block, ctx) {
         return;
@@ -1233,7 +1438,7 @@ fn remember_gray(
         };
         let path = block.templates.get(*index).cloned().unwrap_or_default();
         for hit in found {
-            if let Some(stored) = percent_hit(frame, &hit, &path) {
+            if let Some(stored) = percent_hit(frame, &hit, &path, view_offset) {
                 push_unique(&mut hits, stored);
             }
         }
@@ -1248,6 +1453,7 @@ fn remember_color(
     options: &MatchOptions,
     selected: &SelectedMatch,
     ctx: &mut RunContext,
+    view_offset: (i32, i32),
 ) {
     if !can_store_positions(block, ctx) {
         return;
@@ -1271,7 +1477,7 @@ fn remember_color(
         apply_color_filter(haystack, &mut peak, &mut found, &rules);
         let path = block.templates.get(*index).cloned().unwrap_or_default();
         for hit in found {
-            if let Some(stored) = percent_hit(frame, &hit, &path) {
+            if let Some(stored) = percent_hit(frame, &hit, &path, view_offset) {
                 push_unique(&mut hits, stored);
             }
         }
@@ -1279,13 +1485,18 @@ fn remember_color(
     commit_remembered(ctx, hits);
 }
 
-fn percent_hit(frame: TargetFrame, hit: &MatchHit, path: &str) -> Option<RememberedHit> {
+fn percent_hit(
+    frame: TargetFrame,
+    hit: &MatchHit,
+    path: &str,
+    view_offset: (i32, i32),
+) -> Option<RememberedHit> {
     if !hit.found || hit.width <= 0 || hit.height <= 0 || frame.width <= 0 || frame.height <= 0 {
         return None;
     }
     let stored = RememberedHit {
-        x: f64::from(hit.x) * 100.0 / f64::from(frame.width),
-        y: f64::from(hit.y) * 100.0 / f64::from(frame.height),
+        x: f64::from(hit.x + view_offset.0) * 100.0 / f64::from(frame.width),
+        y: f64::from(hit.y + view_offset.1) * 100.0 / f64::from(frame.height),
         width: f64::from(hit.width) * 100.0 / f64::from(frame.width),
         height: f64::from(hit.height) * 100.0 / f64::from(frame.height),
         confidence: hit.confidence,

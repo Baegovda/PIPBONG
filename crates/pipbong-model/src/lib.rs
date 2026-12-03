@@ -19,5 +19,6 @@ pub use mutation::FeatureGroupMutation;
 pub use project::Project;
 pub use workflow::TargetFrame;
 pub use workflow::{
-    Block, ClickBlock, ImageFindBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock, Workflow,
+    Block, ClickBlock, ImageFindBlock, KeyPressBlock, LoopRegion, Region, TextBlock, WaitBlock,
+    Workflow,
 };

@@ -1475,6 +1475,67 @@ mod tests {
     }
 
     #[test]
+    fn custom_regions_try_the_next_area_when_the_first_is_blank() {
+        let (needle, _) = pattern();
+        let mut hay = GrayImage::filled(40, 30, 20).expect("hay");
+        for y in 0..30 {
+            for x in 0..16 {
+                hay.pixels[(y * 40 + x) as usize] = 0;
+            }
+        }
+        hay.paste(&needle, 24, 4);
+        let mut block = image_block();
+        block.search_area = "CustomRegion".into();
+        block.custom_regions = vec![
+            pipbong_model::Region {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 100.0,
+            },
+            pipbong_model::Region {
+                x: 40.0,
+                y: 0.0,
+                width: 60.0,
+                height: 100.0,
+            },
+        ];
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let frame = crate::context::TargetFrame {
+            x: 100,
+            y: 50,
+            width: 40,
+            height: 30,
+        };
+        let mut ctx = RunContext::default();
+        ctx.target_frame = Some(frame);
+        ctx.window_metrics = Some(crate::context::WindowMetrics {
+            frame,
+            client_width: 40,
+            client_height: 30,
+            client_origin: None,
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        });
+        let mut pixels = finder(vec![needle], vec![hay]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success, "{}", result.message);
+        assert!(
+            finished_message(&ctx).contains("(12,7)"),
+            "{}",
+            finished_message(&ctx)
+        );
+        assert!(!finished_message(&ctx).contains("(28,7)"));
+        assert_eq!(finished_attempts(&ctx), 1);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(ctx.last_match, (128, 57));
+        assert_eq!(ctx.screen_point, (128, 57));
+    }
+
+    #[test]
     fn primed_trigger_reuses_the_monitor_match() {
         let (needle, hay) = pattern();
         let workflow = Workflow {
