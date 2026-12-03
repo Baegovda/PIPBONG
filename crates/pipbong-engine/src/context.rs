@@ -105,6 +105,9 @@ pub struct RunContext {
     pub pipbong_ctrl: bool,
     pub pipbong_alt: bool,
     pub pipbong_shift: bool,
+    /// Virtual keys this run sent down and has not sent a tracked up for.
+    /// An untracked pulse does not change this set.
+    pub synthetic_keys: HashSet<i64>,
     pub clicks: Vec<ClickCommand>,
     pub text_units: Vec<TextUnit>,
     defer_retry: HashSet<i64>,
@@ -195,6 +198,7 @@ impl Default for RunContext {
             pipbong_ctrl: false,
             pipbong_alt: false,
             pipbong_shift: false,
+            synthetic_keys: HashSet::new(),
             clicks: Vec::new(),
             text_units: Vec::new(),
             defer_retry: HashSet::new(),

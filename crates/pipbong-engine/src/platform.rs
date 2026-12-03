@@ -137,6 +137,11 @@ pub trait Platform {
         ModifierDown::default()
     }
 
+    /// Physical key state for one virtual key, not including keys this run left down.
+    fn key_physically_down(&mut self, _virtual_key: i64, _ctx: &mut RunContext) -> bool {
+        false
+    }
+
     fn send_key_edge(&mut self, edge: KeyEdge, ctx: &mut RunContext) {
         ctx.record_key_edge(edge);
     }

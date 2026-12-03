@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use pipbong_model::{Block, ClickBlock, ImageFindBlock, KeyPressBlock, TextBlock, WaitBlock};
 use pipbong_vision::{
     find_all, find_all_bgr, find_peak, find_peak_bgr, is_effectively_grayscale, meets_threshold,
@@ -195,11 +197,14 @@ fn execute_key<P: Platform>(
     {
         return BlockOutcome::plain(false, "수정키 동작이 없습니다");
     }
+    let user_main_down = block.use_main_key && platform.key_physically_down(block.virtual_key, ctx);
     let held = effective_modifiers(ctx, platform);
     platform.send_key(block, ctx);
-    for edge in key_edges(block, held) {
-        remember_modifier_edge(ctx, edge);
-        platform.send_key_edge(edge, ctx);
+    for stroke in key_edges(block, held, &ctx.synthetic_keys, user_main_down) {
+        if stroke.tracked {
+            remember_tracked_edge(ctx, stroke.edge);
+        }
+        platform.send_key_edge(stroke.edge, ctx);
     }
     BlockOutcome::plain(true, key_summary(block))
 }
@@ -208,7 +213,17 @@ const VK_SHIFT: i64 = 0x10;
 const VK_CONTROL: i64 = 0x11;
 const VK_MENU: i64 = 0x12;
 
-fn key_edges(block: &KeyPressBlock, held: ModifierDown) -> Vec<KeyEdge> {
+struct KeyStroke {
+    edge: KeyEdge,
+    tracked: bool,
+}
+
+fn key_edges(
+    block: &KeyPressBlock,
+    held: ModifierDown,
+    synthetic: &HashSet<i64>,
+    user_main_down: bool,
+) -> Vec<KeyStroke> {
     let main = main_action(&block.action);
     if block.use_main_key && main == "Tap" && modifier_family_down(block.virtual_key, held) {
         return Vec::new();
@@ -247,8 +262,29 @@ fn key_edges(block: &KeyPressBlock, held: ModifierDown) -> Vec<KeyEdge> {
             "Down" => push_edge(block.virtual_key, true, &mut live, &mut edges),
             "Up" => push_edge(block.virtual_key, false, &mut live, &mut edges),
             _ => {
-                push_edge(block.virtual_key, true, &mut live, &mut edges);
-                push_edge(block.virtual_key, false, &mut live, &mut edges);
+                if synthetic.contains(&block.virtual_key) {
+                    // Already down from this run: untracked gap. A real finger keeps
+                    // the key down, so the second edge is only needed when it is not.
+                    edges.push(KeyStroke {
+                        edge: KeyEdge {
+                            virtual_key: block.virtual_key,
+                            down: false,
+                        },
+                        tracked: false,
+                    });
+                    if !user_main_down {
+                        edges.push(KeyStroke {
+                            edge: KeyEdge {
+                                virtual_key: block.virtual_key,
+                                down: true,
+                            },
+                            tracked: false,
+                        });
+                    }
+                } else {
+                    push_edge(block.virtual_key, true, &mut live, &mut edges);
+                    push_edge(block.virtual_key, false, &mut live, &mut edges);
+                }
             }
         }
     }
@@ -293,29 +329,20 @@ fn apply_modifier(
     virtual_key: i64,
     live: &mut bool,
     applied: &mut bool,
-    edges: &mut Vec<KeyEdge>,
+    edges: &mut Vec<KeyStroke>,
 ) {
     if action == "None" || action == "Up" || before {
         return;
     }
     if action == "Down" {
         *live = true;
-        edges.push(KeyEdge {
-            virtual_key,
-            down: true,
-        });
+        edges.push(tracked_stroke(virtual_key, true));
         *applied = true;
         return;
     }
-    edges.push(KeyEdge {
-        virtual_key,
-        down: true,
-    });
+    edges.push(tracked_stroke(virtual_key, true));
     *live = false;
-    edges.push(KeyEdge {
-        virtual_key,
-        down: false,
-    });
+    edges.push(tracked_stroke(virtual_key, false));
 }
 
 fn release_modifier_up(
@@ -323,20 +350,24 @@ fn release_modifier_up(
     before: bool,
     virtual_key: i64,
     live: &mut bool,
-    edges: &mut Vec<KeyEdge>,
+    edges: &mut Vec<KeyStroke>,
 ) {
     if action == "Up" && !before && *live {
         *live = false;
-        edges.push(KeyEdge {
-            virtual_key,
-            down: false,
-        });
+        edges.push(tracked_stroke(virtual_key, false));
     }
 }
 
-fn push_edge(virtual_key: i64, down: bool, live: &mut ModifierDown, edges: &mut Vec<KeyEdge>) {
+fn push_edge(virtual_key: i64, down: bool, live: &mut ModifierDown, edges: &mut Vec<KeyStroke>) {
     set_modifier_family(virtual_key, down, live);
-    edges.push(KeyEdge { virtual_key, down });
+    edges.push(tracked_stroke(virtual_key, down));
+}
+
+fn tracked_stroke(virtual_key: i64, down: bool) -> KeyStroke {
+    KeyStroke {
+        edge: KeyEdge { virtual_key, down },
+        tracked: true,
+    }
 }
 
 fn main_action(action: &str) -> &str {
@@ -538,19 +569,23 @@ fn effective_modifiers<P: Platform>(ctx: &mut RunContext, platform: &mut P) -> M
     }
 }
 
-fn remember_modifier_edge(ctx: &mut RunContext, edge: KeyEdge) {
-    let down = edge.down;
+fn remember_tracked_edge(ctx: &mut RunContext, edge: KeyEdge) {
+    if edge.down {
+        ctx.synthetic_keys.insert(edge.virtual_key);
+    } else {
+        ctx.synthetic_keys.remove(&edge.virtual_key);
+    }
     match edge.virtual_key {
-        0x11 | 0xA2 | 0xA3 => ctx.pipbong_ctrl = down,
-        0x12 | 0xA4 | 0xA5 => ctx.pipbong_alt = down,
-        0x10 | 0xA0 | 0xA1 => ctx.pipbong_shift = down,
+        0x11 | 0xA2 | 0xA3 => ctx.pipbong_ctrl = edge.down,
+        0x12 | 0xA4 | 0xA5 => ctx.pipbong_alt = edge.down,
+        0x10 | 0xA0 | 0xA1 => ctx.pipbong_shift = edge.down,
         _ => {}
     }
 }
 
 fn emit_modifier(ctx: &mut RunContext, platform: &mut impl Platform, virtual_key: i64, down: bool) {
     let edge = KeyEdge { virtual_key, down };
-    remember_modifier_edge(ctx, edge);
+    remember_tracked_edge(ctx, edge);
     platform.send_key_edge(edge, ctx);
 }
 

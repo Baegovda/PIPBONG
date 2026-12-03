@@ -475,7 +475,7 @@ mod tests {
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
     use pipbong_vision::{BgrImage, GrayImage};
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
 
     struct Script {
         now: i64,
@@ -483,6 +483,7 @@ mod tests {
         stop_after_sleeps: Option<i32>,
         random_returns_max: bool,
         held: ModifierDown,
+        held_keys: HashSet<i64>,
         finds: VecDeque<FindResult>,
         miss_limits: Vec<i64>,
     }
@@ -495,6 +496,7 @@ mod tests {
                 stop_after_sleeps: None,
                 random_returns_max: false,
                 held: ModifierDown::default(),
+                held_keys: HashSet::new(),
                 finds: VecDeque::new(),
                 miss_limits: Vec::new(),
             }
@@ -516,6 +518,10 @@ mod tests {
 
         fn modifiers_physically_down(&mut self, _ctx: &mut RunContext) -> ModifierDown {
             self.held
+        }
+
+        fn key_physically_down(&mut self, virtual_key: i64, _ctx: &mut RunContext) -> bool {
+            self.held_keys.contains(&virtual_key)
         }
 
         fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
@@ -958,6 +964,94 @@ mod tests {
         assert!(result.success);
         assert!(ctx.key_edges.is_empty());
         assert_eq!(ctx.clicks[0].kind, ClickKind::Move);
+    }
+
+    #[test]
+    fn same_key_tap_pulses_without_forgetting_the_hold() {
+        let down = Block::KeyPress(KeyPressBlock {
+            virtual_key: 81,
+            action: "Down".into(),
+            use_main_key: true,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        });
+        let workflow = Workflow {
+            blocks: vec![down.clone(), key_q()],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script::default();
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["Q 누름", "Q 탭"]);
+        assert_eq!(script.sleeps, 0);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+            ]
+        );
+        assert!(ctx.synthetic_keys.contains(&81));
+
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            held_keys: HashSet::from([81]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+            ]
+        );
+        assert!(ctx.synthetic_keys.contains(&81));
+
+        let workflow = Workflow {
+            blocks: vec![key_q()],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            held_keys: HashSet::from([81]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+            ]
+        );
+        assert!(!ctx.synthetic_keys.contains(&81));
     }
 
     #[test]
