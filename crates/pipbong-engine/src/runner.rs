@@ -1135,6 +1135,49 @@ mod tests {
     }
 
     #[test]
+    fn client_move_posts_shift_ctrl_and_the_three_main_buttons() {
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 77;
+        ctx.pipbong_ctrl = true;
+        ctx.synthetic_buttons.insert("Middle".into());
+        let block = ClickBlock {
+            target: "Fixed".into(),
+            x: 12,
+            y: -3,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "MoveOnly".into(),
+            count: 1,
+            use_client_coordinates: true,
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            held: ModifierDown {
+                alt: true,
+                shift: true,
+                ..ModifierDown::default()
+            },
+            held_keys: HashSet::from([0x02, 0x05]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(ctx.clicks.len(), 0);
+        assert_eq!(ctx.mouse_moves.len(), 1);
+        let posted = ctx.mouse_moves[0];
+        assert_eq!(posted.hwnd, 77);
+        assert_eq!(posted.message, 0x0200);
+        assert_eq!(posted.keys, 0x0004 | 0x0008 | 0x0002 | 0x0010);
+        assert_eq!(posted.position, (0xFFFDu32 << 16) | 12);
+    }
+
+    #[test]
     fn same_key_tap_pulses_without_forgetting_the_hold() {
         let down = Block::KeyPress(KeyPressBlock {
             virtual_key: 81,

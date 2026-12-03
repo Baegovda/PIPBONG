@@ -10,9 +10,10 @@ use crate::context::{
     regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame, WindowMetrics,
     WindowPercent,
 };
+use crate::hold_release::{client_move_lparam, mouse_move_key_state, MOUSE_MOVE_MESSAGE};
 use crate::platform::{
-    ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, Platform,
-    TextUnit, UnicodeStroke,
+    ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, MouseMove,
+    Platform, TextUnit, UnicodeStroke,
 };
 
 pub struct BlockOutcome {
@@ -511,7 +512,11 @@ fn execute_click<P: Platform>(
     }
     let (x, y) = click_message_point(block, ctx);
     if block.action == "MoveOnly" {
-        platform.click(click_command(ClickKind::Move, x, y, block), ctx);
+        if block.use_client_coordinates && ctx.target_hwnd != 0 {
+            record_client_mouse_move(block, ctx, platform, x, y);
+        } else {
+            platform.click(click_command(ClickKind::Move, x, y, block), ctx);
+        }
         return BlockOutcome::plain(true, format!("커서만 이동 · ({x},{y})"));
     }
     let applied = press_click_modifiers(block, ctx, platform);
@@ -528,6 +533,34 @@ fn execute_click<P: Platform>(
         maybe_pointer(ctx, Some((x, y)));
     }
     BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"))
+}
+
+fn record_client_mouse_move<P: Platform>(
+    _block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    x: i64,
+    y: i64,
+) {
+    let modifiers = effective_modifiers(ctx, platform);
+    let shift = modifiers.shift
+        || platform.key_physically_down(0x10, ctx)
+        || platform.key_physically_down(0xA0, ctx)
+        || platform.key_physically_down(0xA1, ctx);
+    let ctrl = modifiers.ctrl
+        || platform.key_physically_down(0x11, ctx)
+        || platform.key_physically_down(0xA2, ctx)
+        || platform.key_physically_down(0xA3, ctx);
+    let left = platform.key_physically_down(0x01, ctx) || ctx.synthetic_buttons.contains("Left");
+    let right = platform.key_physically_down(0x02, ctx) || ctx.synthetic_buttons.contains("Right");
+    let middle =
+        platform.key_physically_down(0x04, ctx) || ctx.synthetic_buttons.contains("Middle");
+    ctx.mouse_moves.push(MouseMove {
+        hwnd: ctx.target_hwnd,
+        message: MOUSE_MOVE_MESSAGE,
+        keys: mouse_move_key_state(shift, ctrl, left, right, middle),
+        position: client_move_lparam(x, y),
+    });
 }
 
 fn click_message_point(block: &ClickBlock, ctx: &RunContext) -> (i64, i64) {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::keyboard::{keyboard_input, KeyboardInput};
 use crate::platform::{
-    ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
+    ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, MouseMove, TextUnit, UnicodeStroke,
 };
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
@@ -146,6 +146,8 @@ pub struct RunContext {
     pub window_metrics: Option<WindowMetrics>,
     pub pointer_visual: bool,
     pub has_target_window: bool,
+    /// Target window for a client-only cursor move. Zero keeps the screen move.
+    pub target_hwnd: u64,
     pub events: Vec<RunEvent>,
     pub keys: Vec<KeyCommand>,
     pub key_edges: Vec<KeyEdge>,
@@ -173,6 +175,7 @@ pub struct RunContext {
     input_session_active: bool,
     session_modifiers: ModifierDown,
     pub clicks: Vec<ClickCommand>,
+    pub mouse_moves: Vec<MouseMove>,
     pub text_units: Vec<TextUnit>,
     pub unicode_strokes: Vec<UnicodeStroke>,
     defer_retry: HashSet<i64>,
@@ -259,6 +262,7 @@ impl Default for RunContext {
             window_metrics: None,
             pointer_visual: false,
             has_target_window: false,
+            target_hwnd: 0,
             events: Vec::new(),
             keys: Vec::new(),
             key_edges: Vec::new(),
@@ -275,6 +279,7 @@ impl Default for RunContext {
             input_session_active: false,
             session_modifiers: ModifierDown::default(),
             clicks: Vec::new(),
+            mouse_moves: Vec::new(),
             text_units: Vec::new(),
             unicode_strokes: Vec::new(),
             defer_retry: HashSet::new(),

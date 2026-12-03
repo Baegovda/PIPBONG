@@ -49,6 +49,15 @@ pub enum ClickKind {
     CursorClick,
 }
 
+/// One `WM_MOUSEMOVE` posted into a target window's client area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseMove {
+    pub hwnd: u64,
+    pub message: u32,
+    pub keys: u32,
+    pub position: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClickCommand {
     pub kind: ClickKind,

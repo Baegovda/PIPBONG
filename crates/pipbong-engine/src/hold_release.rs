@@ -205,7 +205,10 @@ const WM_MBUTTONUP: u32 = 0x0207;
 const WM_XBUTTONUP: u32 = 0x020C;
 const MK_LBUTTON: u32 = 0x0001;
 const MK_RBUTTON: u32 = 0x0002;
+const MK_SHIFT: u32 = 0x0004;
+const MK_CONTROL: u32 = 0x0008;
 const MK_MBUTTON: u32 = 0x0010;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const MK_XBUTTON1: u32 = 0x0020;
 const MK_XBUTTON2: u32 = 0x0040;
 const XBUTTON1: u32 = 1;
@@ -218,7 +221,15 @@ const MOUSEEVENTF_XUP: u32 = 0x0100;
 pub trait HoldTargetBackend {
     fn validate(&mut self, hwnd: u64, process_id: u64, path: &str) -> bool;
     fn client_point(&mut self, hwnd: u64) -> Option<(i32, i32)>;
-    fn mouse_state(&self) -> u32;
+    fn mouse_state(&self) -> u32 {
+        mouse_move_key_state(
+            self.key_down(0x10) || self.key_down(0xA0) || self.key_down(0xA1),
+            self.key_down(0x11) || self.key_down(0xA2) || self.key_down(0xA3),
+            self.key_down(0x01),
+            self.key_down(0x02),
+            self.key_down(0x04),
+        )
+    }
     fn key_down(&self, virtual_key: i64) -> bool;
     fn post(&mut self, hwnd: u64, message: u32, keys: u32, position: u32) -> bool;
     fn record_mouse_up(&mut self, flags: u32, mouse_data: u32);
@@ -314,6 +325,34 @@ fn modifier_family_down<B: HoldTargetBackend>(backend: &B, virtual_key: i64) -> 
     };
     family.iter().any(|key| backend.key_down(*key))
 }
+
+/// Key-state word for `WM_MOUSEMOVE` and a hold-button release.
+/// Alt and the side buttons are not part of this word.
+pub fn mouse_move_key_state(shift: bool, ctrl: bool, left: bool, right: bool, middle: bool) -> u32 {
+    let mut state = 0;
+    if shift {
+        state |= MK_SHIFT;
+    }
+    if ctrl {
+        state |= MK_CONTROL;
+    }
+    if left {
+        state |= MK_LBUTTON;
+    }
+    if right {
+        state |= MK_RBUTTON;
+    }
+    if middle {
+        state |= MK_MBUTTON;
+    }
+    state
+}
+
+pub(crate) fn client_move_lparam(x: i64, y: i64) -> u32 {
+    pack_words(x as u16, y as u16)
+}
+
+pub(crate) const MOUSE_MOVE_MESSAGE: u32 = WM_MOUSEMOVE;
 
 fn pack_words(low: u16, high: u16) -> u32 {
     (u32::from(high) << 16) | u32::from(low)
@@ -561,6 +600,43 @@ mod tests {
         fn record_key_up(&mut self, virtual_key: i64) {
             self.keys.push(virtual_key);
         }
+    }
+
+    struct Derived {
+        down: Vec<i64>,
+        posts: Vec<u32>,
+    }
+
+    impl HoldTargetBackend for Derived {
+        fn validate(&mut self, _hwnd: u64, _process_id: u64, _path: &str) -> bool {
+            true
+        }
+        fn client_point(&mut self, _hwnd: u64) -> Option<(i32, i32)> {
+            Some((4, 5))
+        }
+        fn key_down(&self, virtual_key: i64) -> bool {
+            self.down.contains(&virtual_key)
+        }
+        fn post(&mut self, _hwnd: u64, _message: u32, keys: u32, _position: u32) -> bool {
+            self.posts.push(keys);
+            true
+        }
+        fn record_mouse_up(&mut self, _flags: u32, _mouse_data: u32) {}
+        fn record_key_up(&mut self, _virtual_key: i64) {}
+    }
+
+    #[test]
+    fn mouse_move_state_omits_alt_and_side_buttons() {
+        assert_eq!(
+            mouse_move_key_state(true, false, true, false, false),
+            MK_SHIFT | MK_LBUTTON
+        );
+        let mut derived = Derived {
+            down: vec![0x12, 0x05, 0xA0, 0x01],
+            posts: Vec::new(),
+        };
+        release_to_target(&mut derived, 9, 0x01, 1, "");
+        assert_eq!(derived.posts, vec![MK_SHIFT]);
     }
 
     const MK_SHIFT: u32 = 0x0004;
