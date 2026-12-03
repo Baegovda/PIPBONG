@@ -29,6 +29,7 @@ pub struct ForegroundSnapshot {
     pub process_path: String,
     pub pipbong: bool,
     pub shell_transient: bool,
+    pub monotonic_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

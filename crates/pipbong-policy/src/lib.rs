@@ -1,11 +1,13 @@
 //! Session run policy. Behavior matches `SessionRunPolicy` in the C++ app.
 //! The foreground gate uses the Windows rules: a linked process or a longer title decides main versus sub, a default profile does not match a binding, and a trigger that may run in the background still refuses the default profile.
 //! A foreground profile is chosen by the visible window root, then the process path, then a title that is not already owned by another profile. An empty stored path can be filled from that window, and this app or the shell stays on the default profile.
+//! A changed window waits until it stays still. Watching, a held Alt key, or a window being dragged only remembers the profile. This app and the task switcher do not change it.
 
 mod foreground;
 mod invariants;
 mod mt19937;
 mod profile_foreground;
+mod profile_switch;
 mod run_mode;
 
 pub use foreground::{
@@ -18,6 +20,11 @@ pub use profile_foreground::{
     heal_profile_bindings, profile_id_for_foreground_hwnd, profile_id_for_process_path,
     profile_id_for_title_binding, resolve_foreground_profile, BindingHeal, Desktop, DesktopWindow,
     ForegroundSnapshot, LinkedProfile, MatchKind, ResolveResult,
+};
+pub use profile_switch::{
+    apply_foreground_profile, commit_manual_profile_switch, flush_deferred_profile,
+    mark_automatic_profile_switch, should_restore_linked_profile, SwitchEffect, SwitchGates,
+    SwitchMemory, FOREGROUND_STABILITY_MS, MIN_AUTO_SWITCH_MS,
 };
 
 pub use invariants::{
