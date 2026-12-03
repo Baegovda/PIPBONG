@@ -149,6 +149,14 @@ pub struct Channel {
     inner: Arc<ChannelState>,
 }
 
+impl Clone for Channel {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
 impl Channel {
     pub fn record(&self, success: bool, elapsed_ms: i64, message: impl Into<String>) {
         let mut pending = lock_pending(&self.inner.pending);
@@ -254,6 +262,10 @@ impl RunUiPublisher {
         });
         lock_map(&self.state.channels).insert(feature_id.to_string(), Arc::clone(&inner));
         Channel { inner }
+    }
+
+    pub fn retire(&self, feature_id: &str) {
+        self.state.retire(feature_id);
     }
 
     pub fn flush(&self, feature_id: &str) {
