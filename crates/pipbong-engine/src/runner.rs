@@ -1128,6 +1128,110 @@ mod tests {
     }
 
     #[test]
+    fn held_mouse_buttons_are_released_without_tracking_the_up() {
+        let hold = ClickBlock {
+            target: "Fixed".into(),
+            x: 4,
+            y: 5,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Down".into(),
+            count: 4,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(hold)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.synthetic_buttons.contains("Left"));
+        assert!(ctx.injected_buttons.contains("Left"));
+        ctx.release_tracked_buttons();
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert!(ctx.injected_buttons.contains("Left"));
+        assert_eq!(ctx.clicks.len(), 2);
+        assert_eq!(ctx.clicks[1].kind, ClickKind::CursorClick);
+        assert_eq!(ctx.clicks[1].action, "Up");
+        assert_eq!(ctx.clicks[1].button, "Left");
+
+        let tap = ClickBlock {
+            button: "Right".into(),
+            action: "Tap".into(),
+            count: 3,
+            ..hold_cleared()
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert!(ctx.injected_buttons.contains("Right"));
+        assert_eq!(ctx.clicks.len(), 3);
+
+        let wheel = ClickBlock {
+            button: "WheelDown".into(),
+            action: "Down".into(),
+            count: 2,
+            ..hold_cleared()
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(wheel)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert!(ctx.injected_buttons.is_empty());
+        assert_eq!(ctx.clicks.len(), 2);
+
+        let side = ClickBlock {
+            button: "Back".into(),
+            action: "Down".into(),
+            count: 1,
+            ..hold_cleared()
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(side)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        ctx.end_mouse_session();
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert!(ctx.injected_buttons.is_empty());
+        assert_eq!(
+            ctx.clicks.last().map(|click| click.action.as_str()),
+            Some("Up")
+        );
+    }
+
+    fn hold_cleared() -> ClickBlock {
+        ClickBlock {
+            target: "Fixed".into(),
+            x: 0,
+            y: 0,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 1,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    #[test]
     fn last_match_click_needs_a_match_and_keeps_an_older_match() {
         let workflow = Workflow {
             blocks: vec![click_last_match(true, 1, 2)],

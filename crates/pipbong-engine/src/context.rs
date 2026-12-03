@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::platform::{ClickCommand, KeyCommand, KeyEdge, TextUnit};
+use crate::platform::{ClickCommand, ClickKind, KeyCommand, KeyEdge, TextUnit};
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
 
@@ -108,6 +108,13 @@ pub struct RunContext {
     /// Virtual keys this run sent down and has not sent a tracked up for.
     /// An untracked pulse does not change this set.
     pub synthetic_keys: HashSet<i64>,
+    /// Mouse buttons this run sent down and has not sent a tracked up for.
+    /// Wheel buttons are never recorded. A session release sends those ups
+    /// without tracking them again.
+    pub synthetic_buttons: HashSet<String>,
+    /// Buttons this run has pressed at least once. A tap removes the hold but
+    /// leaves this set until the input session ends.
+    pub injected_buttons: HashSet<String>,
     pub clicks: Vec<ClickCommand>,
     pub text_units: Vec<TextUnit>,
     defer_retry: HashSet<i64>,
@@ -199,6 +206,8 @@ impl Default for RunContext {
             pipbong_alt: false,
             pipbong_shift: false,
             synthetic_keys: HashSet::new(),
+            synthetic_buttons: HashSet::new(),
+            injected_buttons: HashSet::new(),
             clicks: Vec::new(),
             text_units: Vec::new(),
             defer_retry: HashSet::new(),
@@ -212,6 +221,30 @@ impl Default for RunContext {
 }
 
 impl RunContext {
+    /// Release buttons this run still holds. The ups are not tracked again.
+    pub fn release_tracked_buttons(&mut self) {
+        let held: Vec<String> = self.synthetic_buttons.drain().collect();
+        for button in held {
+            self.clicks.push(ClickCommand {
+                kind: ClickKind::CursorClick,
+                x: 0,
+                y: 0,
+                button,
+                action: "Up".into(),
+                count: 1,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            });
+        }
+    }
+
+    /// Release held buttons and forget which buttons this run ever pressed.
+    pub fn end_mouse_session(&mut self) {
+        self.release_tracked_buttons();
+        self.injected_buttons.clear();
+    }
+
     pub fn log(&mut self, message: impl Into<String>) {
         self.events.push(RunEvent::Log(message.into()));
     }

@@ -656,6 +656,35 @@ fn emit_repeated_clicks<P: Platform>(
         let mut command = click_command(kind, x, y, block);
         command.count = 1;
         platform.click(command, ctx);
+        track_button(block, ctx);
+    }
+}
+
+fn track_button(block: &ClickBlock, ctx: &mut RunContext) {
+    if !is_tracked_button(&block.button) {
+        return;
+    }
+    match block.action.as_str() {
+        "Down" => note_mouse(ctx, &block.button, true),
+        "Up" => note_mouse(ctx, &block.button, false),
+        "MoveOnly" => {}
+        _ => {
+            note_mouse(ctx, &block.button, true);
+            note_mouse(ctx, &block.button, false);
+        }
+    }
+}
+
+fn is_tracked_button(button: &str) -> bool {
+    matches!(button, "Left" | "Right" | "Middle" | "Back" | "Forward")
+}
+
+fn note_mouse(ctx: &mut RunContext, button: &str, down: bool) {
+    if down {
+        ctx.synthetic_buttons.insert(button.to_string());
+        ctx.injected_buttons.insert(button.to_string());
+    } else {
+        ctx.synthetic_buttons.remove(button);
     }
 }
 
