@@ -195,9 +195,10 @@ fn execute_key<P: Platform>(
     {
         return BlockOutcome::plain(false, "수정키 동작이 없습니다");
     }
-    let held = platform.modifiers_physically_down(ctx);
+    let held = effective_modifiers(ctx, platform);
     platform.send_key(block, ctx);
     for edge in key_edges(block, held) {
+        remember_modifier_edge(ctx, edge);
         platform.send_key_edge(edge, ctx);
     }
     BlockOutcome::plain(true, key_summary(block))
@@ -448,8 +449,10 @@ fn execute_click<P: Platform>(
         platform.click(click_command(ClickKind::Move, x, y, block), ctx);
         return BlockOutcome::plain(true, format!("커서만 이동 · ({x},{y})"));
     }
+    let applied = press_click_modifiers(block, ctx, platform);
     if block.target == "CurrentPosition" {
         platform.click(click_command(ClickKind::CursorClick, 0, 0, block), ctx);
+        release_click_modifiers(block, applied, ctx, platform);
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
@@ -458,6 +461,7 @@ fn execute_click<P: Platform>(
         click_command(ClickKind::Click, click_x, click_y, block),
         ctx,
     );
+    release_click_modifiers(block, applied, ctx, platform);
     if block.use_client_coordinates {
         maybe_pointer(ctx, Some((x, y)));
     }
@@ -523,6 +527,86 @@ fn client_origin(ctx: &RunContext) -> Option<(i64, i64)> {
         .as_ref()
         .and_then(|metrics| metrics.client_origin)
         .map(|(x, y)| (i64::from(x), i64::from(y)))
+}
+
+fn effective_modifiers<P: Platform>(ctx: &mut RunContext, platform: &mut P) -> ModifierDown {
+    let user = platform.modifiers_physically_down(ctx);
+    ModifierDown {
+        ctrl: user.ctrl || ctx.pipbong_ctrl,
+        alt: user.alt || ctx.pipbong_alt,
+        shift: user.shift || ctx.pipbong_shift,
+    }
+}
+
+fn remember_modifier_edge(ctx: &mut RunContext, edge: KeyEdge) {
+    let down = edge.down;
+    match edge.virtual_key {
+        0x11 | 0xA2 | 0xA3 => ctx.pipbong_ctrl = down,
+        0x12 | 0xA4 | 0xA5 => ctx.pipbong_alt = down,
+        0x10 | 0xA0 | 0xA1 => ctx.pipbong_shift = down,
+        _ => {}
+    }
+}
+
+fn emit_modifier(ctx: &mut RunContext, platform: &mut impl Platform, virtual_key: i64, down: bool) {
+    let edge = KeyEdge { virtual_key, down };
+    remember_modifier_edge(ctx, edge);
+    platform.send_key_edge(edge, ctx);
+}
+
+/// Ctrl, then Alt, then Shift. A modifier that is already down is not pressed again.
+fn press_click_modifiers<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> (bool, bool, bool) {
+    if !click_presses_modifiers(&block.action) || !(block.ctrl || block.alt || block.shift) {
+        return (false, false, false);
+    }
+    let held = effective_modifiers(ctx, platform);
+    let mut applied = (false, false, false);
+    if block.ctrl && !held.ctrl {
+        emit_modifier(ctx, platform, 0x11, true);
+        applied.0 = true;
+    }
+    if block.alt && !held.alt {
+        emit_modifier(ctx, platform, 0x12, true);
+        applied.1 = true;
+    }
+    if block.shift && !held.shift {
+        emit_modifier(ctx, platform, 0x10, true);
+        applied.2 = true;
+    }
+    applied
+}
+
+/// A tap releases only the modifiers this click pressed, in reverse. A hold leaves them down.
+fn release_click_modifiers<P: Platform>(
+    block: &ClickBlock,
+    applied: (bool, bool, bool),
+    ctx: &mut RunContext,
+    platform: &mut P,
+) {
+    if !click_is_tap(&block.action) {
+        return;
+    }
+    if applied.2 {
+        emit_modifier(ctx, platform, 0x10, false);
+    }
+    if applied.1 {
+        emit_modifier(ctx, platform, 0x12, false);
+    }
+    if applied.0 {
+        emit_modifier(ctx, platform, 0x11, false);
+    }
+}
+
+fn click_is_tap(action: &str) -> bool {
+    action != "Down" && action != "Up" && action != "MoveOnly"
+}
+
+fn click_presses_modifiers(action: &str) -> bool {
+    click_is_tap(action) || action == "Down"
 }
 
 fn click_command(kind: ClickKind, x: i64, y: i64, block: &ClickBlock) -> ClickCommand {

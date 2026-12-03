@@ -830,6 +830,137 @@ mod tests {
     }
 
     #[test]
+    fn click_presses_modifiers_before_the_button_and_releases_a_tap() {
+        let tap = ClickBlock {
+            target: "Fixed".into(),
+            x: 10,
+            y: 20,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 1,
+            use_client_coordinates: false,
+            ctrl: true,
+            alt: false,
+            shift: true,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["클릭 · (10,20)"]);
+        assert_eq!(ctx.clicks.len(), 1);
+        assert_eq!(ctx.clicks[0].x, 10);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: false
+                },
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: false
+                },
+            ]
+        );
+        assert!(!ctx.pipbong_ctrl && !ctx.pipbong_shift);
+
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            held: ModifierDown {
+                ctrl: true,
+                ..ModifierDown::default()
+            },
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: false
+                },
+            ]
+        );
+
+        let mut hold = tap.clone();
+        hold.action = "Down".into();
+        hold.alt = false;
+        let follow = KeyPressBlock {
+            virtual_key: 81,
+            action: "Tap".into(),
+            use_main_key: true,
+            ctrl_action: "Down".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(hold), Block::KeyPress(follow)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["누름 · (10,20)", "Ctrl↓+Q 탭"]);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+            ]
+        );
+        assert!(ctx.pipbong_ctrl && ctx.pipbong_shift);
+
+        let move_only = ClickBlock {
+            action: "MoveOnly".into(),
+            ctrl: true,
+            shift: true,
+            ..tap
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(move_only)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.key_edges.is_empty());
+        assert_eq!(ctx.clicks[0].kind, ClickKind::Move);
+    }
+
+    #[test]
     fn last_match_click_needs_a_match_and_keeps_an_older_match() {
         let workflow = Workflow {
             blocks: vec![click_last_match(true, 1, 2)],
