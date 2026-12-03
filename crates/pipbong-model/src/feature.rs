@@ -106,19 +106,19 @@ impl Feature {
         self.id = id.into();
     }
 
-    pub(crate) fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    pub(crate) fn run_mode(&self) -> FeatureRunMode {
+    pub fn run_mode(&self) -> FeatureRunMode {
         self.run_mode
     }
 
-    pub(crate) fn set_run_mode(&mut self, mode: FeatureRunMode) {
+    pub fn set_run_mode(&mut self, mode: FeatureRunMode) {
         self.run_mode = mode;
     }
 
@@ -324,11 +324,11 @@ impl Feature {
         self.trigger_list_animations = animations.clamped();
     }
 
-    pub(crate) fn workflow(&self) -> &Workflow {
+    pub fn workflow(&self) -> &Workflow {
         &self.workflow
     }
 
-    pub(crate) fn workflow_mut(&mut self) -> &mut Workflow {
+    pub fn workflow_mut(&mut self) -> &mut Workflow {
         &mut self.workflow
     }
 }
