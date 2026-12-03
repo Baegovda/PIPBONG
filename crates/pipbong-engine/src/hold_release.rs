@@ -2,7 +2,11 @@
 //! The started hotkey and the locked window are copied before later edits.
 //! A mouse button is posted to that window only when this run injected it and
 //! the found window still matches. Otherwise the release is a global cleanup.
-//! Real posting and `SendInput` stay outside this crate.
+//! A mouse release posted to the window checks the process twice, clears that
+//! button's key-state bit, and keeps the side-button identity in the high word.
+//! A failed check or post falls back to one untracked button-up. A keyboard
+//! hotkey is one untracked key-up, and a modifier the user is still holding is
+//! left down. Real `PostMessage` and `SendInput` stay outside this crate.
 
 use std::collections::HashSet;
 
@@ -188,6 +192,131 @@ fn window_matches(window: &TargetWindow, binding: &WindowBinding) -> bool {
             .title
             .to_ascii_lowercase()
             .contains(&binding.title.to_ascii_lowercase())
+}
+
+const VK_LBUTTON: i64 = 0x01;
+const VK_RBUTTON: i64 = 0x02;
+const VK_MBUTTON: i64 = 0x04;
+const VK_XBUTTON1: i64 = 0x05;
+const VK_XBUTTON2: i64 = 0x06;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONUP: u32 = 0x0207;
+const WM_XBUTTONUP: u32 = 0x020C;
+const MK_LBUTTON: u32 = 0x0001;
+const MK_RBUTTON: u32 = 0x0002;
+const MK_MBUTTON: u32 = 0x0010;
+const MK_XBUTTON1: u32 = 0x0020;
+const MK_XBUTTON2: u32 = 0x0040;
+const XBUTTON1: u32 = 1;
+const XBUTTON2: u32 = 2;
+const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+const MOUSEEVENTF_XUP: u32 = 0x0100;
+
+pub trait HoldTargetBackend {
+    fn validate(&mut self, hwnd: u64, process_id: u64, path: &str) -> bool;
+    fn client_point(&mut self, hwnd: u64) -> Option<(i32, i32)>;
+    fn mouse_state(&self) -> u32;
+    fn key_down(&self, virtual_key: i64) -> bool;
+    fn post(&mut self, hwnd: u64, message: u32, keys: u32, position: u32) -> bool;
+    fn record_mouse_up(&mut self, flags: u32, mouse_data: u32);
+    fn record_key_up(&mut self, virtual_key: i64);
+}
+
+/// Post a mouse-up into the target window, or record one untracked release
+/// when the window no longer matches. A keyboard hotkey never posts.
+pub fn release_to_target<B: HoldTargetBackend>(
+    backend: &mut B,
+    hwnd: u64,
+    virtual_key: i64,
+    process_id: u64,
+    path: &str,
+) {
+    if !is_mouse_vk(virtual_key) {
+        force_key_up(backend, virtual_key);
+        return;
+    }
+    if !backend.validate(hwnd, process_id, path) {
+        force_mouse_up(backend, virtual_key);
+        return;
+    }
+    let Some((x, y)) = backend.client_point(hwnd) else {
+        force_mouse_up(backend, virtual_key);
+        return;
+    };
+    if !backend.validate(hwnd, process_id, path) {
+        force_mouse_up(backend, virtual_key);
+        return;
+    }
+    let (message, keys) = mouse_up_message(virtual_key, backend.mouse_state());
+    let position = pack_words(x as u16, y as u16);
+    if !backend.post(hwnd, message, keys, position) {
+        force_mouse_up(backend, virtual_key);
+    }
+}
+
+fn is_mouse_vk(virtual_key: i64) -> bool {
+    matches!(
+        virtual_key,
+        VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2
+    )
+}
+
+fn mouse_up_message(virtual_key: i64, state: u32) -> (u32, u32) {
+    match virtual_key {
+        VK_LBUTTON => (WM_LBUTTONUP, state & !MK_LBUTTON),
+        VK_RBUTTON => (WM_RBUTTONUP, state & !MK_RBUTTON),
+        VK_MBUTTON => (WM_MBUTTONUP, state & !MK_MBUTTON),
+        VK_XBUTTON1 => (
+            WM_XBUTTONUP,
+            pack_words((state & !MK_XBUTTON1) as u16, XBUTTON1 as u16),
+        ),
+        _ => (
+            WM_XBUTTONUP,
+            pack_words((state & !MK_XBUTTON2) as u16, XBUTTON2 as u16),
+        ),
+    }
+}
+
+fn force_mouse_up<B: HoldTargetBackend>(backend: &mut B, virtual_key: i64) {
+    let (flags, mouse_data) = match virtual_key {
+        VK_RBUTTON => (MOUSEEVENTF_RIGHTUP, 0),
+        VK_MBUTTON => (MOUSEEVENTF_MIDDLEUP, 0),
+        VK_XBUTTON1 => (MOUSEEVENTF_XUP, XBUTTON1),
+        VK_XBUTTON2 => (MOUSEEVENTF_XUP, XBUTTON2),
+        _ => (MOUSEEVENTF_LEFTUP, 0),
+    };
+    backend.record_mouse_up(flags, mouse_data);
+}
+
+fn force_key_up<B: HoldTargetBackend>(backend: &mut B, virtual_key: i64) {
+    if is_modifier_vk(virtual_key) && modifier_family_down(backend, virtual_key) {
+        return;
+    }
+    backend.record_key_up(virtual_key);
+}
+
+fn is_modifier_vk(virtual_key: i64) -> bool {
+    matches!(
+        virtual_key,
+        0x10 | 0xA0 | 0xA1 | 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5
+    )
+}
+
+fn modifier_family_down<B: HoldTargetBackend>(backend: &B, virtual_key: i64) -> bool {
+    let family: &[i64] = match virtual_key {
+        0x10 | 0xA0 | 0xA1 => &[0x10, 0xA0, 0xA1],
+        0x11 | 0xA2 | 0xA3 => &[0x11, 0xA2, 0xA3],
+        0x12 | 0xA4 | 0xA5 => &[0x12, 0xA4, 0xA5],
+        _ => return false,
+    };
+    family.iter().any(|key| backend.key_down(*key))
+}
+
+fn pack_words(low: u16, high: u16) -> u32 {
+    (u32::from(high) << 16) | u32::from(low)
 }
 
 fn clean_path(path: &str) -> String {
@@ -387,5 +516,131 @@ mod tests {
         restore_cursor(&cursor, &mut ports);
         assert_eq!(ports.moves, 1);
         assert_eq!(ports.moved, (-2010, 250));
+    }
+
+    struct Native {
+        valid: bool,
+        point_ok: bool,
+        replace_on_point: bool,
+        posted_ok: bool,
+        held: i64,
+        validations: i32,
+        posts: Vec<(u64, u32, u32, u32)>,
+        mouse: Vec<(u32, u32)>,
+        keys: Vec<i64>,
+    }
+
+    impl HoldTargetBackend for Native {
+        fn validate(&mut self, hwnd: u64, process_id: u64, path: &str) -> bool {
+            self.validations += 1;
+            self.valid && hwnd == 77 && process_id == 44 && path == "owner.exe"
+        }
+        fn client_point(&mut self, _hwnd: u64) -> Option<(i32, i32)> {
+            if self.replace_on_point {
+                self.valid = false;
+            }
+            if self.point_ok {
+                Some((-23, 45))
+            } else {
+                None
+            }
+        }
+        fn mouse_state(&self) -> u32 {
+            MK_CONTROL | MK_SHIFT | MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2
+        }
+        fn key_down(&self, virtual_key: i64) -> bool {
+            self.held != 0 && virtual_key == self.held
+        }
+        fn post(&mut self, hwnd: u64, message: u32, keys: u32, position: u32) -> bool {
+            self.posts.push((hwnd, message, keys, position));
+            self.posted_ok
+        }
+        fn record_mouse_up(&mut self, flags: u32, mouse_data: u32) {
+            self.mouse.push((flags, mouse_data));
+        }
+        fn record_key_up(&mut self, virtual_key: i64) {
+            self.keys.push(virtual_key);
+        }
+    }
+
+    const MK_SHIFT: u32 = 0x0004;
+    const MK_CONTROL: u32 = 0x0008;
+
+    fn low_word(value: u32) -> u16 {
+        value as u16
+    }
+
+    fn high_word(value: u32) -> u16 {
+        (value >> 16) as u16
+    }
+
+    #[test]
+    fn target_mouse_up_checks_the_process_twice_and_clears_that_button() {
+        let mut native = Native {
+            valid: true,
+            point_ok: true,
+            replace_on_point: false,
+            posted_ok: true,
+            held: 0,
+            validations: 0,
+            posts: Vec::new(),
+            mouse: Vec::new(),
+            keys: Vec::new(),
+        };
+        let buttons = [
+            (VK_LBUTTON, WM_LBUTTONUP, MK_LBUTTON, 0),
+            (VK_RBUTTON, WM_RBUTTONUP, MK_RBUTTON, 0),
+            (VK_MBUTTON, WM_MBUTTONUP, MK_MBUTTON, 0),
+            (VK_XBUTTON1, WM_XBUTTONUP, MK_XBUTTON1, XBUTTON1),
+            (VK_XBUTTON2, WM_XBUTTONUP, MK_XBUTTON2, XBUTTON2),
+        ];
+        for (key, message, mask, side) in buttons {
+            native.validations = 0;
+            native.posts.clear();
+            native.mouse.clear();
+            release_to_target(&mut native, 77, key, 44, "owner.exe");
+            assert_eq!(native.posts.len(), 1);
+            assert!(native.mouse.is_empty());
+            let (hwnd, posted, keys, position) = native.posts[0];
+            assert_eq!(hwnd, 77);
+            assert_eq!(posted, message);
+            assert_eq!(native.validations, 2);
+            assert_eq!(low_word(keys) & mask as u16, 0);
+            assert_ne!(low_word(keys) & MK_CONTROL as u16, 0);
+            assert_ne!(low_word(keys) & MK_SHIFT as u16, 0);
+            assert_eq!(low_word(position) as i16, -23);
+            assert_eq!(high_word(position) as i16, 45);
+            if side != 0 {
+                assert_eq!(u32::from(high_word(keys)), side);
+            }
+        }
+        for scenario in 0..4 {
+            native.valid = scenario != 0;
+            native.point_ok = scenario != 1;
+            native.replace_on_point = scenario == 2;
+            native.posted_ok = scenario != 3;
+            native.posts.clear();
+            native.mouse.clear();
+            release_to_target(&mut native, 77, VK_XBUTTON1, 44, "owner.exe");
+            assert_eq!(native.mouse, vec![(MOUSEEVENTF_XUP, XBUTTON1)]);
+            assert_eq!(native.posts.len(), if scenario == 3 { 1 } else { 0 });
+            native.valid = true;
+            native.point_ok = true;
+            native.replace_on_point = false;
+            native.posted_ok = true;
+        }
+        native.validations = 0;
+        native.posts.clear();
+        native.keys.clear();
+        release_to_target(&mut native, 77, b'A' as i64, 44, "owner.exe");
+        assert_eq!(native.keys, vec![b'A' as i64]);
+        assert!(native.posts.is_empty());
+        assert_eq!(native.validations, 0);
+        for side in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            native.held = side;
+            native.keys.clear();
+            release_to_target(&mut native, 77, side, 44, "owner.exe");
+            assert!(native.keys.is_empty());
+        }
     }
 }
