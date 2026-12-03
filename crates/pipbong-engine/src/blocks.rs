@@ -557,23 +557,116 @@ fn execute_click<P: Platform>(
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
+    if block.target == "LastMatch" && ctx.target_hwnd != 0 {
+        click_last_match_on_window(block, ctx, platform, x, y);
+        if block.use_client_coordinates {
+            maybe_pointer(ctx, Some((x, y)));
+        }
+        return BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"));
+    }
     if fixed_client_into_closed_window(block, ctx, platform) {
         if block.use_client_coordinates {
             maybe_pointer(ctx, Some((x, y)));
         }
         return BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"));
     }
-    let applied = press_click_modifiers(block, ctx, platform);
-    let (click_x, click_y) = click_screen_point(block, ctx, x, y);
-    if places_screen_cursor(&block.button, &block.action) {
-        ctx.note_screen_cursor(click_x, click_y);
+    if open_fixed_client(block, ctx, platform) {
+        match platform.client_to_screen(ctx.target_hwnd, x, y, ctx) {
+            None => {
+                if block.use_client_coordinates {
+                    maybe_pointer(ctx, Some((x, y)));
+                }
+                return BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"));
+            }
+            Some((click_x, click_y)) => {
+                emit_placed_click(block, ctx, platform, ClickKind::Click, click_x, click_y);
+                if block.use_client_coordinates {
+                    maybe_pointer(ctx, Some((x, y)));
+                }
+                return BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"));
+            }
+        }
     }
-    emit_repeated_clicks(block, ClickKind::Click, click_x, click_y, ctx, platform);
-    release_click_modifiers(block, applied, ctx, platform);
+    let (click_x, click_y) = click_screen_point(block, ctx, x, y);
+    emit_placed_click(block, ctx, platform, ClickKind::Click, click_x, click_y);
     if block.use_client_coordinates {
         maybe_pointer(ctx, Some((x, y)));
     }
     BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"))
+}
+
+/// Last-match against a real handle follows `ClientToScreen` / `ScreenToClient`.
+/// A handle of zero keeps the older clamp, including when no window is open.
+fn click_last_match_on_window<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    message_x: i64,
+    message_y: i64,
+) {
+    let hwnd = ctx.target_hwnd;
+    let screen = if block.use_client_coordinates && ctx.has_screen_point {
+        Some(ctx.screen_point)
+    } else if block.use_client_coordinates {
+        platform.client_to_screen(hwnd, message_x, message_y, ctx)
+    } else {
+        Some((message_x, message_y))
+    };
+    match screen {
+        Some((screen_x, screen_y)) if platform.target_window_open(hwnd, ctx) => {
+            if let Some((client_x, client_y)) =
+                platform.screen_to_client(hwnd, screen_x, screen_y, ctx)
+            {
+                if let Some((click_x, click_y)) =
+                    platform.client_to_screen(hwnd, client_x, client_y, ctx)
+                {
+                    emit_placed_click(block, ctx, platform, ClickKind::Click, click_x, click_y);
+                }
+                return;
+            }
+            emit_placed_click(
+                block,
+                ctx,
+                platform,
+                ClickKind::CursorClick,
+                screen_x,
+                screen_y,
+            );
+        }
+        Some((screen_x, screen_y)) => {
+            emit_placed_click(
+                block,
+                ctx,
+                platform,
+                ClickKind::CursorClick,
+                screen_x,
+                screen_y,
+            );
+        }
+        None => {
+            emit_placed_click(block, ctx, platform, ClickKind::Click, message_x, message_y);
+        }
+    }
+}
+
+fn emit_placed_click<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    kind: ClickKind,
+    x: i64,
+    y: i64,
+) {
+    let applied = press_click_modifiers(block, ctx, platform);
+    match kind {
+        ClickKind::Click if places_screen_cursor(&block.button, &block.action) => {
+            ctx.note_screen_cursor(x, y);
+        }
+        ClickKind::CursorClick if block.action != "Up" => ctx.note_cursor_jump(x, y),
+        _ => {}
+    }
+    emit_repeated_clicks(block, kind, x, y, ctx, platform);
+    release_click_modifiers(block, applied, ctx, platform);
 }
 
 fn record_client_mouse_move<P: Platform>(
@@ -624,45 +717,17 @@ fn click_screen_point(
     message_y: i64,
 ) -> (i64, i64) {
     if block.target == "LastMatch" && block.use_client_coordinates && ctx.has_screen_point {
-        return clamp_screen_into_client(ctx, ctx.screen_point.0, ctx.screen_point.1)
+        return ctx
+            .clamp_screen_into_client(ctx.screen_point.0, ctx.screen_point.1)
             .unwrap_or(ctx.screen_point);
     }
     if block.use_client_coordinates {
-        return client_point_to_screen(ctx, message_x, message_y).unwrap_or((message_x, message_y));
+        return ctx
+            .client_point_to_screen(message_x, message_y)
+            .unwrap_or((message_x, message_y));
     }
-    clamp_screen_into_client(ctx, message_x, message_y).unwrap_or((message_x, message_y))
-}
-
-fn client_point_to_screen(ctx: &RunContext, x: i64, y: i64) -> Option<(i64, i64)> {
-    let (origin_x, origin_y) = client_origin(ctx)?;
-    clamp_screen_into_client(ctx, origin_x + x, origin_y + y)
-}
-
-fn clamp_screen_into_client(ctx: &RunContext, screen_x: i64, screen_y: i64) -> Option<(i64, i64)> {
-    let metrics = ctx.window_metrics.as_ref()?;
-    let (origin_x, origin_y) = metrics.client_origin?;
-    let origin_x = i64::from(origin_x);
-    let origin_y = i64::from(origin_y);
-    let max_x = if metrics.client_width > 0 {
-        i64::from(metrics.client_width) - 1
-    } else {
-        0
-    };
-    let max_y = if metrics.client_height > 0 {
-        i64::from(metrics.client_height) - 1
-    } else {
-        0
-    };
-    let client_x = (screen_x - origin_x).clamp(0, max_x);
-    let client_y = (screen_y - origin_y).clamp(0, max_y);
-    Some((origin_x + client_x, origin_y + client_y))
-}
-
-fn client_origin(ctx: &RunContext) -> Option<(i64, i64)> {
-    ctx.window_metrics
-        .as_ref()
-        .and_then(|metrics| metrics.client_origin)
-        .map(|(x, y)| (i64::from(x), i64::from(y)))
+    ctx.clamp_screen_into_client(message_x, message_y)
+        .unwrap_or((message_x, message_y))
 }
 
 fn effective_modifiers<P: Platform>(ctx: &mut RunContext, platform: &mut P) -> ModifierDown {
@@ -743,17 +808,28 @@ fn release_click_modifiers<P: Platform>(
 }
 
 /// A fixed client click into a handle that is no longer a window sends nothing.
-/// Last-match clicks keep the screen path. The block still reports success.
+/// Last-match clicks keep their own conversion path. The block still reports success.
 fn fixed_client_into_closed_window<P: Platform>(
     block: &ClickBlock,
     ctx: &mut RunContext,
     platform: &mut P,
 ) -> bool {
+    fixed_client_target(block, ctx) && !platform.target_window_open(ctx.target_hwnd, ctx)
+}
+
+fn open_fixed_client<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> bool {
+    fixed_client_target(block, ctx) && platform.target_window_open(ctx.target_hwnd, ctx)
+}
+
+fn fixed_client_target(block: &ClickBlock, ctx: &RunContext) -> bool {
     block.target != "LastMatch"
         && block.target != "CurrentPosition"
         && block.use_client_coordinates
         && ctx.target_hwnd != 0
-        && !platform.target_window_open(ctx.target_hwnd, ctx)
 }
 
 fn uses_client_cursor_tap(block: &ClickBlock, ctx: &RunContext) -> bool {

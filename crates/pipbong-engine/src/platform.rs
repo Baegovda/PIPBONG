@@ -191,6 +191,53 @@ pub trait Platform {
         hwnd != 0
     }
 
+    /// `ClientToScreen` failed for this open window. The default conversion still runs.
+    fn client_conversion_failed(&mut self, _hwnd: u64, _ctx: &mut RunContext) -> bool {
+        false
+    }
+
+    /// `ScreenToClient` failed for this open window. The default conversion still runs.
+    fn screen_conversion_failed(&mut self, _hwnd: u64, _ctx: &mut RunContext) -> bool {
+        false
+    }
+
+    fn client_point_converts(&mut self, hwnd: u64, ctx: &mut RunContext) -> bool {
+        hwnd != 0 && self.target_window_open(hwnd, ctx) && !self.client_conversion_failed(hwnd, ctx)
+    }
+
+    fn screen_point_converts(&mut self, hwnd: u64, ctx: &mut RunContext) -> bool {
+        hwnd != 0 && self.target_window_open(hwnd, ctx) && !self.screen_conversion_failed(hwnd, ctx)
+    }
+
+    /// Client point to screen. `None` means the window is closed or the conversion failed.
+    /// A missing size leaves the point unchanged. A known client size clamps it first.
+    fn client_to_screen(
+        &mut self,
+        hwnd: u64,
+        x: i64,
+        y: i64,
+        ctx: &mut RunContext,
+    ) -> Option<(i64, i64)> {
+        if !self.client_point_converts(hwnd, ctx) {
+            return None;
+        }
+        Some(ctx.client_point_to_screen(x, y).unwrap_or((x, y)))
+    }
+
+    /// Screen point to client, without clamping. `None` means conversion failed.
+    fn screen_to_client(
+        &mut self,
+        hwnd: u64,
+        x: i64,
+        y: i64,
+        ctx: &mut RunContext,
+    ) -> Option<(i64, i64)> {
+        if !self.screen_point_converts(hwnd, ctx) {
+            return None;
+        }
+        ctx.screen_point_to_client(x, y)
+    }
+
     fn find(&mut self, _block: &ImageFindBlock, _ctx: &mut RunContext) -> FindResult {
         FindResult::miss()
     }

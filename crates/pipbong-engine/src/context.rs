@@ -635,6 +635,60 @@ impl RunContext {
         self.settled_cursor = Some((x, y));
     }
 
+    /// `SetCursorPos` without the 16 ms settle used before a screen tap.
+    pub fn note_cursor_jump(&mut self, x: i64, y: i64) {
+        if self.cursor_is_near(x, y) {
+            return;
+        }
+        self.cursor_points.push((x, y));
+        self.settled_cursor = Some((x, y));
+    }
+
+    pub(crate) fn client_origin(&self) -> Option<(i64, i64)> {
+        self.window_metrics
+            .as_ref()
+            .and_then(|metrics| metrics.client_origin)
+            .map(|(x, y)| (i64::from(x), i64::from(y)))
+    }
+
+    pub(crate) fn client_point_to_screen(&self, x: i64, y: i64) -> Option<(i64, i64)> {
+        let (origin_x, origin_y) = self.client_origin()?;
+        self.clamp_screen_into_client(origin_x + x, origin_y + y)
+    }
+
+    pub(crate) fn screen_point_to_client(
+        &self,
+        screen_x: i64,
+        screen_y: i64,
+    ) -> Option<(i64, i64)> {
+        let (origin_x, origin_y) = self.client_origin()?;
+        Some((screen_x - origin_x, screen_y - origin_y))
+    }
+
+    pub(crate) fn clamp_screen_into_client(
+        &self,
+        screen_x: i64,
+        screen_y: i64,
+    ) -> Option<(i64, i64)> {
+        let metrics = self.window_metrics.as_ref()?;
+        let (origin_x, origin_y) = metrics.client_origin?;
+        let origin_x = i64::from(origin_x);
+        let origin_y = i64::from(origin_y);
+        let max_x = if metrics.client_width > 0 {
+            i64::from(metrics.client_width) - 1
+        } else {
+            0
+        };
+        let max_y = if metrics.client_height > 0 {
+            i64::from(metrics.client_height) - 1
+        } else {
+            0
+        };
+        let client_x = (screen_x - origin_x).clamp(0, max_x);
+        let client_y = (screen_y - origin_y).clamp(0, max_y);
+        Some((origin_x + client_x, origin_y + client_y))
+    }
+
     pub fn note_input_pause(&mut self, ms: u32) {
         self.input_pauses.push(ms);
     }

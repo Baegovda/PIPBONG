@@ -495,6 +495,8 @@ mod tests {
         miss_limits: Vec<i64>,
         cursor_client: VecDeque<Option<(i64, i64)>>,
         closed_windows: HashSet<u64>,
+        failed_client_to_screen: HashSet<u64>,
+        failed_screen_to_client: HashSet<u64>,
     }
 
     impl Default for Script {
@@ -510,6 +512,8 @@ mod tests {
                 miss_limits: Vec::new(),
                 cursor_client: VecDeque::new(),
                 closed_windows: HashSet::new(),
+                failed_client_to_screen: HashSet::new(),
+                failed_screen_to_client: HashSet::new(),
             }
         }
     }
@@ -541,6 +545,14 @@ mod tests {
 
         fn target_window_open(&mut self, hwnd: u64, _ctx: &mut RunContext) -> bool {
             hwnd != 0 && !self.closed_windows.contains(&hwnd)
+        }
+
+        fn client_conversion_failed(&mut self, hwnd: u64, _ctx: &mut RunContext) -> bool {
+            self.failed_client_to_screen.contains(&hwnd)
+        }
+
+        fn screen_conversion_failed(&mut self, hwnd: u64, _ctx: &mut RunContext) -> bool {
+            self.failed_screen_to_client.contains(&hwnd)
         }
 
         fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
@@ -579,6 +591,22 @@ mod tests {
             alt_action: "None".into(),
             shift_action: "None".into(),
         })
+    }
+
+    fn client_metrics() -> crate::context::WindowMetrics {
+        crate::context::WindowMetrics {
+            frame: crate::context::TargetFrame {
+                x: 100,
+                y: 50,
+                width: 80,
+                height: 60,
+            },
+            client_width: 80,
+            client_height: 60,
+            client_origin: Some((100, 50)),
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        }
     }
 
     fn click_last_match(offset: bool, x: i64, y: i64) -> Block {
@@ -1812,6 +1840,119 @@ mod tests {
         let result = run(&workflow, &mut ctx, &mut script);
         assert!(result.success);
         assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (6, 8));
+        assert_eq!(ctx.clicks[0].kind, ClickKind::Click);
+    }
+
+    #[test]
+    fn an_open_window_drops_a_client_click_when_conversion_fails() {
+        let fixed = ClickBlock {
+            target: "Fixed".into(),
+            x: 4,
+            y: 5,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 2,
+            use_client_coordinates: true,
+            ctrl: false,
+            alt: false,
+            shift: true,
+        };
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 11;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(fixed)],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            failed_client_to_screen: HashSet::from([11]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (4,5)")
+        );
+        assert!(ctx.clicks.is_empty());
+        assert!(ctx.mouse_inputs.is_empty());
+        assert!(ctx.key_edges.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 11;
+        ctx.has_last_match = true;
+        ctx.has_screen_point = true;
+        ctx.screen_point = (500, 400);
+        ctx.window_metrics = Some(client_metrics());
+        let mut block = match click_last_match(true, 1, 2) {
+            Block::Click(block) => block,
+            _ => unreachable!(),
+        };
+        block.shift = true;
+        ctx.last_match = (5, 6);
+        let workflow = Workflow {
+            blocks: vec![Block::Click(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            failed_screen_to_client: HashSet::from([11]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(ctx.clicks[0].kind, ClickKind::CursorClick);
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (500, 400));
+        assert!(ctx
+            .key_edges
+            .iter()
+            .any(|edge| edge.virtual_key == 0x10 && edge.down));
+        assert!(ctx.input_pauses.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 2);
+        assert_eq!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
+        assert_eq!(ctx.cursor_points, vec![(500, 400)]);
+
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 11;
+        ctx.has_last_match = true;
+        ctx.has_screen_point = true;
+        ctx.screen_point = (500, 400);
+        ctx.window_metrics = Some(client_metrics());
+        ctx.last_match = (5, 6);
+        let workflow = Workflow {
+            blocks: vec![click_last_match(true, 1, 2)],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            failed_client_to_screen: HashSet::from([11]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (6,8)")
+        );
+        assert!(ctx.clicks.is_empty());
+        assert!(ctx.key_edges.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 11;
+        ctx.has_last_match = true;
+        ctx.has_screen_point = true;
+        ctx.screen_point = (500, 400);
+        ctx.window_metrics = Some(client_metrics());
+        ctx.last_match = (5, 6);
+        let workflow = Workflow {
+            blocks: vec![click_last_match(true, 1, 2)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(ctx.clicks[0].kind, ClickKind::Click);
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (179, 109));
+        assert_eq!(ctx.input_pauses.first().copied(), Some(16));
     }
 
     #[test]
