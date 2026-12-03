@@ -515,6 +515,9 @@ fn poll_image_find<P: Platform>(
     let mut match_work_ms = 0i64;
 
     loop {
+        if !await_capture_window(block, ctx, platform, monitor) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
         polls += 1;
         ctx.poll_attempt = polls;
         if ctx.stop || !wait_while_paused(ctx, platform) {
@@ -616,6 +619,9 @@ fn poll_color_image_find<P: Platform>(
     let mut match_work_ms = 0i64;
 
     loop {
+        if !await_capture_window(block, ctx, platform, monitor) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
         polls += 1;
         ctx.poll_attempt = polls;
         if ctx.stop || !wait_while_paused(ctx, platform) {
@@ -1764,6 +1770,29 @@ fn stopped_find(threshold: f64, polls: i64, match_work_ms: i64) -> FindResult {
         screen_point: None,
         poll_attempts: polls,
         match_duration_ms: match_work_ms,
+    }
+}
+
+fn await_capture_window<P: Platform>(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    monitor: bool,
+) -> bool {
+    loop {
+        if !platform.scoped_target_poll_allowed(ctx) {
+            if !sleep_unless_stopped(platform, ctx, block.poll_interval_ms) {
+                return false;
+            }
+            continue;
+        }
+        if monitor && !platform.trigger_monitor_capture_allowed(ctx) {
+            if !sleep_unless_stopped(platform, ctx, block.poll_interval_ms) {
+                return false;
+            }
+            continue;
+        }
+        return true;
     }
 }
 

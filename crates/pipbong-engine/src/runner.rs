@@ -897,6 +897,8 @@ mod tests {
         captures: i32,
         sleeps: i32,
         stop_after_sleeps: Option<i32>,
+        deny_scoped_polls: i32,
+        deny_monitor_polls: i32,
     }
 
     impl Platform for Pixels {
@@ -905,6 +907,22 @@ mod tests {
             if self.stop_after_sleeps == Some(self.sleeps) {
                 ctx.stop = true;
             }
+        }
+
+        fn scoped_target_poll_allowed(&mut self, _ctx: &mut RunContext) -> bool {
+            if self.deny_scoped_polls > 0 {
+                self.deny_scoped_polls -= 1;
+                return false;
+            }
+            true
+        }
+
+        fn trigger_monitor_capture_allowed(&mut self, _ctx: &mut RunContext) -> bool {
+            if self.deny_monitor_polls > 0 {
+                self.deny_monitor_polls -= 1;
+                return false;
+            }
+            true
         }
 
         fn image_find_sources(&mut self, block: &ImageFindBlock) -> Option<ImageFindSources> {
@@ -949,6 +967,8 @@ mod tests {
             captures: 0,
             sleeps: 0,
             stop_after_sleeps: None,
+            deny_scoped_polls: 0,
+            deny_monitor_polls: 0,
         }
     }
 
@@ -1402,6 +1422,56 @@ mod tests {
         assert_eq!(ctx.last_match, (14, -1));
         assert_eq!(ctx.screen_point, (214, 107));
         assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (214, 107));
+    }
+
+    #[test]
+    fn capture_waits_without_counting_while_the_target_gate_is_closed() {
+        let (needle, hay) = pattern();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let mut pixels = finder(vec![needle.clone()], vec![hay.clone()]);
+        pixels.deny_scoped_polls = 2;
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success);
+        assert_eq!(finished_attempts(&ctx), 1);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(pixels.sleeps, 0);
+
+        let mut pixels = finder(vec![needle.clone()], vec![hay.clone()]);
+        pixels.deny_monitor_polls = 2;
+        let mut ctx = RunContext::default();
+        ctx.trigger_monitor_block = 0;
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success);
+        assert_eq!(finished_attempts(&ctx), 1);
+        assert_eq!(pixels.captures, 1);
+
+        let mut pixels = finder(vec![needle.clone()], vec![hay]);
+        pixels.deny_monitor_polls = 5;
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(result.success);
+        assert_eq!(pixels.captures, 1);
+        assert_eq!(pixels.deny_monitor_polls, 5);
+
+        let mut block = image_block();
+        block.poll_interval_ms = 10;
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut pixels = finder(vec![needle], Vec::new());
+        pixels.deny_scoped_polls = 8;
+        pixels.stop_after_sleeps = Some(1);
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!result.success);
+        assert_eq!(result.message, "사용자가 중지함");
+        assert_eq!(finished_attempts(&ctx), 0);
+        assert_eq!(pixels.captures, 0);
     }
 
     #[test]

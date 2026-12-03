@@ -145,4 +145,14 @@ pub trait Platform {
     ) -> Option<BgrImage> {
         None
     }
+
+    /// Foreground scope. `true` when no gate is installed.
+    fn scoped_target_poll_allowed(&mut self, _ctx: &mut RunContext) -> bool {
+        true
+    }
+
+    /// Other features own capture. Checked only during trigger monitoring.
+    fn trigger_monitor_capture_allowed(&mut self, _ctx: &mut RunContext) -> bool {
+        true
+    }
 }
