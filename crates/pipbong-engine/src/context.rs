@@ -313,6 +313,39 @@ impl Default for RunContext {
 }
 
 impl RunContext {
+    pub fn request_stop(&mut self) {
+        self.stop = true;
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stop
+    }
+
+    /// Clear the stop flag. `reset_pause` also clears pause; a worker restart passes false
+    /// so a manual or trigger pause survives. A primed trigger match is left in place.
+    pub fn reset_stop(&mut self, reset_pause: bool) {
+        self.stop = false;
+        if reset_pause {
+            self.set_paused(false);
+        }
+        self.detection_failed = false;
+        self.nesting_depth = 0;
+        if self.image_find_primed_block < 0 {
+            self.has_last_match = false;
+            self.last_match = (0, 0);
+            self.last_match_confidence = 0.0;
+            self.last_match_threshold = 0.0;
+            self.has_screen_point = false;
+            self.screen_point = (0, 0);
+            self.has_attempt = false;
+            self.has_attempt_point = false;
+            self.attempt_point = (0, 0);
+            self.attempt_confidence = 0.0;
+            self.attempt_threshold = 0.0;
+            self.consumed_matches.clear();
+        }
+    }
+
     /// Publish the pause bit before releasing keys this run still holds.
     /// Setting pause again, or clearing it, does not release.
     pub fn set_paused(&mut self, paused: bool) {
