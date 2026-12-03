@@ -1249,7 +1249,7 @@ fn poll_image_find<P: Platform>(
         let mut physical_origin = None;
         let mut view_offset = (0i32, 0i32);
         if let Some(image) = haystack.as_ref().filter(|_| haystack_usable) {
-            if let Some(crops) = custom_crops(block, ctx) {
+            if let Some(crops) = usable_crops(block, ctx) {
                 for crop in crops {
                     let Some(view) = crop_gray(image, crop.x, crop.y, crop.width, crop.height)
                     else {
@@ -1412,7 +1412,7 @@ fn poll_color_image_find<P: Platform>(
             .as_ref()
             .filter(|image| !image.pixels.is_empty() && !is_mostly_black_bgr(image))
         {
-            if let Some(crops) = custom_crops(block, ctx) {
+            if let Some(crops) = usable_crops(block, ctx) {
                 for crop in crops {
                     let Some(view) = crop_bgr(image, crop.x, crop.y, crop.width, crop.height)
                     else {
@@ -1991,35 +1991,40 @@ struct CropBox {
     physical: (i32, i32),
 }
 
-/// Resolved custom search rectangles, in list order. `None` means the whole
-/// captured image: no usable percent, no target frame, or ROI correction
-/// already chose the search image.
-fn custom_crops(block: &ImageFindBlock, ctx: &RunContext) -> Option<Vec<CropBox>> {
+/// `Some` is the list of search rectangles. `None` means search the captured
+/// image, including ROI correction. A custom or percent area that was requested
+/// but resolves below 2 pixels is an empty capture: `Some` of an empty list,
+/// which does not fall back to the whole image.
+fn usable_crops(block: &ImageFindBlock, ctx: &RunContext) -> Option<Vec<CropBox>> {
     if corrected_origin(block, ctx).is_some() {
         return None;
     }
-    let frame = ctx.target_frame?;
+    let mut requested = false;
     let mut percents = Vec::new();
-    if block.search_area == "ScreenPercent"
-        && block.percent_region.width > 0.0
-        && block.percent_region.height > 0.0
-    {
-        percents.push((
-            block.percent_region.x,
-            block.percent_region.y,
-            block.percent_region.width,
-            block.percent_region.height,
-        ));
+    if block.search_area == "ScreenPercent" {
+        if block.percent_region.width > 0.0 && block.percent_region.height > 0.0 {
+            requested = true;
+            percents.push((
+                block.percent_region.x,
+                block.percent_region.y,
+                block.percent_region.width,
+                block.percent_region.height,
+            ));
+        }
     } else {
         for region in &block.custom_regions {
             if region.width > 0.0 && region.height > 0.0 {
+                requested = true;
                 percents.push((region.x, region.y, region.width, region.height));
             }
         }
     }
-    if percents.is_empty() {
+    if !requested {
         return None;
     }
+    let Some(frame) = ctx.target_frame else {
+        return Some(Vec::new());
+    };
     let mut crops = Vec::new();
     for (x, y, width, height) in percents {
         let hit = RememberedHit {
@@ -2046,11 +2051,7 @@ fn custom_crops(block: &ImageFindBlock, ctx: &RunContext) -> Option<Vec<CropBox>
             physical: (physical_x, physical_y),
         });
     }
-    if crops.is_empty() {
-        None
-    } else {
-        Some(crops)
-    }
+    Some(crops)
 }
 
 fn search_gray(image: &GrayImage, block: &ImageFindBlock, ctx: &RunContext) -> Option<GrayImage> {

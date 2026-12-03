@@ -3166,6 +3166,61 @@ mod tests {
     }
 
     #[test]
+    fn a_search_area_under_two_pixels_does_not_scan_the_whole_image() {
+        let (needle, hay) = pattern();
+        let frame = crate::context::TargetFrame {
+            x: 100,
+            y: 50,
+            width: 40,
+            height: 30,
+        };
+        let mut block = image_block();
+        block.search_area = "CustomRegion".into();
+        block.custom_regions = vec![pipbong_model::Region {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 100.0,
+        }];
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        ctx.target_frame = Some(frame);
+        let mut pixels = finder(vec![needle.clone()], vec![hay.clone()]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(!ctx.has_last_match);
+        assert_eq!(ctx.attempt_confidence, 0.0);
+        assert_eq!(finished_attempts(&ctx), 1);
+        assert_eq!(pixels.captures, 1);
+
+        let mut block = image_block();
+        block.search_area = "ScreenPercent".into();
+        block.percent_region = pipbong_model::Region {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 100.0,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let mut pixels = finder(vec![needle], vec![hay]);
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(!ctx.has_last_match);
+        assert_eq!(pixels.captures, 1);
+    }
+
+    #[test]
     fn primed_trigger_reuses_the_monitor_match() {
         let (needle, hay) = pattern();
         let workflow = Workflow {
