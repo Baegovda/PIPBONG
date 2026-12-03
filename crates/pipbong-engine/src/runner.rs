@@ -1147,11 +1147,12 @@ mod tests {
             loop_regions: Vec::new(),
         };
         let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
         let result = run(&workflow, &mut ctx, &mut Script::default());
         assert!(result.success);
         assert!(ctx.synthetic_buttons.contains("Left"));
         assert!(ctx.injected_buttons.contains("Left"));
-        ctx.release_tracked_buttons();
+        ctx.release_tracked_input();
         assert!(ctx.synthetic_buttons.is_empty());
         assert!(ctx.injected_buttons.contains("Left"));
         assert_eq!(ctx.clicks.len(), 2);
@@ -1206,12 +1207,65 @@ mod tests {
         let mut ctx = RunContext::default();
         let result = run(&workflow, &mut ctx, &mut Script::default());
         assert!(result.success);
-        ctx.end_mouse_session();
+        ctx.end_input_session();
         assert!(ctx.synthetic_buttons.is_empty());
         assert!(ctx.injected_buttons.is_empty());
+        assert_eq!(ctx.clicks.len(), 1);
+        assert_eq!(ctx.clicks[0].action, "Down");
+    }
+
+    #[test]
+    fn session_release_skips_modifiers_the_user_already_held() {
+        let ctrl_down = KeyPressBlock {
+            virtual_key: 0x11,
+            action: "Down".into(),
+            use_main_key: true,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        };
+        let q_down = KeyPressBlock {
+            virtual_key: 81,
+            action: "Down".into(),
+            use_main_key: true,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::KeyPress(ctrl_down), Block::KeyPress(q_down)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown {
+            ctrl: true,
+            ..ModifierDown::default()
+        });
+        ctx.begin_input_session(ModifierDown {
+            shift: true,
+            ..ModifierDown::default()
+        });
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        ctx.release_tracked_input();
+        assert!(ctx.synthetic_keys.is_empty());
+        assert!(!ctx.pipbong_ctrl);
         assert_eq!(
-            ctx.clicks.last().map(|click| click.action.as_str()),
-            Some("Up")
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+            ]
         );
     }
 

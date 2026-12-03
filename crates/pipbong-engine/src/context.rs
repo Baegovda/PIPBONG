@@ -1,8 +1,26 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::platform::{ClickCommand, ClickKind, KeyCommand, KeyEdge, TextUnit};
+use crate::platform::{ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit};
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
+
+fn normalize_modifier_vk(virtual_key: i64) -> i64 {
+    match virtual_key {
+        0xA0 | 0xA1 => 0x10,
+        0xA2 | 0xA3 => 0x11,
+        0xA4 | 0xA5 => 0x12,
+        other => other,
+    }
+}
+
+fn modifier_held_at_session_start(virtual_key: i64, start: ModifierDown) -> bool {
+    match virtual_key {
+        0x10 => start.shift,
+        0x11 => start.ctrl,
+        0x12 => start.alt,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressKind {
@@ -115,6 +133,8 @@ pub struct RunContext {
     /// Buttons this run has pressed at least once. A tap removes the hold but
     /// leaves this set until the input session ends.
     pub injected_buttons: HashSet<String>,
+    input_session_active: bool,
+    session_modifiers: ModifierDown,
     pub clicks: Vec<ClickCommand>,
     pub text_units: Vec<TextUnit>,
     defer_retry: HashSet<i64>,
@@ -208,6 +228,8 @@ impl Default for RunContext {
             synthetic_keys: HashSet::new(),
             synthetic_buttons: HashSet::new(),
             injected_buttons: HashSet::new(),
+            input_session_active: false,
+            session_modifiers: ModifierDown::default(),
             clicks: Vec::new(),
             text_units: Vec::new(),
             defer_retry: HashSet::new(),
@@ -221,9 +243,61 @@ impl Default for RunContext {
 }
 
 impl RunContext {
-    /// Release buttons this run still holds. The ups are not tracked again.
-    pub fn release_tracked_buttons(&mut self) {
-        let held: Vec<String> = self.synthetic_buttons.drain().collect();
+    /// Remember the modifiers already down. A later call keeps the first snapshot.
+    pub fn begin_input_session(&mut self, modifiers: ModifierDown) {
+        if self.input_session_active {
+            return;
+        }
+        self.session_modifiers = modifiers;
+        self.input_session_active = true;
+    }
+
+    /// Release keys and buttons this run still holds. Does nothing before a session starts.
+    /// A modifier that was already down at the start is dropped without a key-up.
+    pub fn release_tracked_input(&mut self) {
+        if !self.input_session_active {
+            return;
+        }
+        self.emit_key_releases();
+        self.emit_button_releases();
+    }
+
+    /// Release a live session, then forget every button this run pressed.
+    /// Ending a session that never started clears the holds without sending ups.
+    pub fn end_input_session(&mut self) {
+        if self.input_session_active {
+            self.emit_key_releases();
+            self.emit_button_releases();
+        } else {
+            self.synthetic_keys.clear();
+            self.synthetic_buttons.clear();
+            self.pipbong_ctrl = false;
+            self.pipbong_alt = false;
+            self.pipbong_shift = false;
+        }
+        self.injected_buttons.clear();
+        self.input_session_active = false;
+    }
+
+    fn emit_key_releases(&mut self) {
+        let mut held: Vec<i64> = self.synthetic_keys.drain().collect();
+        held.sort_unstable();
+        for virtual_key in held {
+            let normalized = normalize_modifier_vk(virtual_key);
+            self.clear_modifier_flag(normalized);
+            if modifier_held_at_session_start(normalized, self.session_modifiers) {
+                continue;
+            }
+            self.key_edges.push(KeyEdge {
+                virtual_key: normalized,
+                down: false,
+            });
+        }
+    }
+
+    fn emit_button_releases(&mut self) {
+        let mut held: Vec<String> = self.synthetic_buttons.drain().collect();
+        held.sort();
         for button in held {
             self.clicks.push(ClickCommand {
                 kind: ClickKind::CursorClick,
@@ -239,10 +313,13 @@ impl RunContext {
         }
     }
 
-    /// Release held buttons and forget which buttons this run ever pressed.
-    pub fn end_mouse_session(&mut self) {
-        self.release_tracked_buttons();
-        self.injected_buttons.clear();
+    fn clear_modifier_flag(&mut self, virtual_key: i64) {
+        match virtual_key {
+            0x11 => self.pipbong_ctrl = false,
+            0x12 => self.pipbong_alt = false,
+            0x10 => self.pipbong_shift = false,
+            _ => {}
+        }
     }
 
     pub fn log(&mut self, message: impl Into<String>) {
