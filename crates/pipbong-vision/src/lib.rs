@@ -1,4 +1,4 @@
-//! Grayscale template matching.
+//! Grayscale and BGR template matching.
 //!
 //! Scores come from OpenCV `TM_CCOEFF_NORMED`. Selection follows `ImageMatcher`:
 //! the strongest peak may sit below the threshold, while the full list keeps only
@@ -8,6 +8,7 @@
 mod matcher;
 
 pub use matcher::{
-    dedupe_overlapping_top_left_first, find_all, find_peak, meets_threshold, scale_factors,
-    GrayImage, MatchHit, MatchOptions, VisionError,
+    dedupe_overlapping_top_left_first, find_all, find_all_bgr, find_peak, find_peak_bgr,
+    is_effectively_grayscale, mean_channel_spread, meets_threshold, region_is_grayscale,
+    scale_factors, to_gray, BgrImage, GrayImage, MatchHit, MatchOptions, VisionError,
 };

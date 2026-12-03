@@ -1,5 +1,5 @@
 use pipbong_model::{ImageFindBlock, KeyPressBlock};
-use pipbong_vision::GrayImage;
+use pipbong_vision::{BgrImage, GrayImage};
 
 use crate::context::RunContext;
 
@@ -89,6 +89,7 @@ pub enum ImageFindSources {
     NoTemplates,
     MissingFile(String),
     Ready(Vec<GrayImage>),
+    Color(Vec<BgrImage>),
 }
 
 pub trait Platform {
@@ -134,6 +135,14 @@ pub trait Platform {
         _block: &ImageFindBlock,
         _ctx: &mut RunContext,
     ) -> Option<GrayImage> {
+        None
+    }
+
+    fn capture_color_image_find(
+        &mut self,
+        _block: &ImageFindBlock,
+        _ctx: &mut RunContext,
+    ) -> Option<BgrImage> {
         None
     }
 }

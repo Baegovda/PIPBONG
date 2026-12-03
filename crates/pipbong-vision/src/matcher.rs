@@ -1,5 +1,6 @@
 use opencv::core::{no_array, Mat, MatTraitConst, Point, Rect, Scalar, Size};
 use opencv::imgproc::{self, FILLED, INTER_AREA, INTER_LINEAR, TM_CCOEFF_NORMED};
+use opencv::prelude::MatTraitConstManual;
 
 const SCALE_EPSILON: f64 = 1e-6;
 const THRESHOLD_EPSILON: f64 = 1e-4;
@@ -477,6 +478,197 @@ fn owned_gray(image: &GrayImage) -> Result<Mat, VisionError> {
     view.try_clone().map_err(VisionError::OpenCv)
 }
 
+/// OpenCV `kGrayscaleMaxMeanChannelSpread`.
+pub const GRAYSCALE_MAX_MEAN_CHANNEL_SPREAD: f64 = 10.0;
+
+/// Interleaved OpenCV B, G, R bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BgrImage {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
+}
+
+impl BgrImage {
+    pub fn new(width: i32, height: i32, pixels: Vec<u8>) -> Result<Self, VisionError> {
+        if width < 0 || height < 0 || pixels.len() != (width as usize) * (height as usize) * 3 {
+            return Err(VisionError::BadImage);
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub fn filled(width: i32, height: i32, b: u8, g: u8, r: u8) -> Result<Self, VisionError> {
+        let mut pixels = Vec::new();
+        pixels.resize((width as usize) * (height as usize) * 3, 0);
+        for pixel in pixels.chunks_exact_mut(3) {
+            pixel[0] = b;
+            pixel[1] = g;
+            pixel[2] = r;
+        }
+        Self::new(width, height, pixels)
+    }
+
+    pub fn paste(&mut self, source: &BgrImage, x: i32, y: i32) {
+        for row in 0..source.height {
+            let target_y = y + row;
+            if target_y < 0 || target_y >= self.height {
+                continue;
+            }
+            for col in 0..source.width {
+                let target_x = x + col;
+                if target_x < 0 || target_x >= self.width {
+                    continue;
+                }
+                let from = ((row * source.width + col) * 3) as usize;
+                let to = ((target_y * self.width + target_x) * 3) as usize;
+                self.pixels[to..to + 3].copy_from_slice(&source.pixels[from..from + 3]);
+            }
+        }
+    }
+}
+
+/// Mean of the per-pixel maximum pairwise channel gap. Empty is `0`.
+pub fn mean_channel_spread(image: &BgrImage) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    for pixel in image.pixels.chunks_exact(3) {
+        let b = i32::from(pixel[0]);
+        let g = i32::from(pixel[1]);
+        let r = i32::from(pixel[2]);
+        sum += f64::from((b - g).abs().max((b - r).abs()).max((g - r).abs()));
+        count += 1.0;
+    }
+    if count == 0.0 {
+        0.0
+    } else {
+        sum / count
+    }
+}
+
+pub fn is_effectively_grayscale(image: &BgrImage) -> bool {
+    image.pixels.is_empty() || mean_channel_spread(image) <= GRAYSCALE_MAX_MEAN_CHANNEL_SPREAD
+}
+
+/// `isMatchRegionGrayscale`: an out-of-bounds box is not grayscale.
+pub fn region_is_grayscale(image: &BgrImage, hit: &MatchHit) -> bool {
+    if !within_bounds(hit, (image.width, image.height)) || hit.width <= 0 || hit.height <= 0 {
+        return false;
+    }
+    let mut pixels = Vec::with_capacity((hit.width * hit.height * 3) as usize);
+    for y in hit.y..hit.y + hit.height {
+        let start = ((y * image.width + hit.x) * 3) as usize;
+        let end = start + (hit.width as usize) * 3;
+        pixels.extend_from_slice(&image.pixels[start..end]);
+    }
+    let crop = BgrImage {
+        width: hit.width,
+        height: hit.height,
+        pixels,
+    };
+    is_effectively_grayscale(&crop)
+}
+
+pub fn to_gray(image: &BgrImage) -> Result<GrayImage, VisionError> {
+    if image.width == 0 || image.height == 0 {
+        return GrayImage::new(image.width, image.height, Vec::new());
+    }
+    let source = owned_bgr(image)?;
+    let mut gray = Mat::default();
+    imgproc::cvt_color(&source, &mut gray, imgproc::COLOR_BGR2GRAY, 0)
+        .map_err(VisionError::OpenCv)?;
+    let bytes = gray.data_bytes().map_err(VisionError::OpenCv)?;
+    GrayImage::new(gray.cols(), gray.rows(), bytes.to_vec())
+}
+
+pub fn find_peak_bgr(
+    haystack: &BgrImage,
+    needle: &BgrImage,
+    options: &MatchOptions,
+) -> Result<MatchHit, VisionError> {
+    if haystack.pixels.is_empty() || needle.pixels.is_empty() {
+        return Ok(MatchHit::default());
+    }
+    let haystack = owned_bgr(haystack)?;
+    let factors = scale_factors(options);
+    let needles = scaled_bgr(needle, &factors)?;
+    find_peak_across_scales(&haystack, &factors, &needles, options)
+}
+
+pub fn find_all_bgr(
+    haystack: &BgrImage,
+    needle: &BgrImage,
+    options: &MatchOptions,
+) -> Result<Vec<MatchHit>, VisionError> {
+    if haystack.pixels.is_empty() || needle.pixels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let haystack = owned_bgr(haystack)?;
+    let factors = scale_factors(options);
+    let needles = scaled_bgr(needle, &factors)?;
+    let mut matches = Vec::new();
+    for (scale, needle_mat) in factors.iter().zip(needles.iter()) {
+        matches.extend(collect_at_scale(
+            &haystack,
+            needle_mat,
+            *scale,
+            options.threshold,
+            true,
+        )?);
+    }
+    let mut matches = dedupe_overlapping_top_left_first(matches);
+    let hay_size = (haystack.cols(), haystack.rows());
+    matches.retain(|hit| {
+        meets_threshold(hit.confidence, options.threshold) && within_bounds(hit, hay_size)
+    });
+    matches.sort_by(top_left_before);
+    Ok(matches)
+}
+
+fn scaled_bgr(needle: &BgrImage, factors: &[f64]) -> Result<Vec<Mat>, VisionError> {
+    let original = owned_bgr(needle)?;
+    let mut scaled = Vec::with_capacity(factors.len());
+    for scale in factors {
+        if (*scale - 1.0).abs() < SCALE_EPSILON {
+            scaled.push(original.try_clone().map_err(VisionError::OpenCv)?);
+            continue;
+        }
+        let width = (f64::from(original.cols()) * scale).round().max(1.0) as i32;
+        let height = (f64::from(original.rows()) * scale).round().max(1.0) as i32;
+        let mut resized = Mat::default();
+        let interpolation = if *scale < 1.0 {
+            INTER_AREA
+        } else {
+            INTER_LINEAR
+        };
+        imgproc::resize(
+            &original,
+            &mut resized,
+            Size::new(width, height),
+            0.0,
+            0.0,
+            interpolation,
+        )
+        .map_err(VisionError::OpenCv)?;
+        scaled.push(resized);
+    }
+    Ok(scaled)
+}
+
+fn owned_bgr(image: &BgrImage) -> Result<Mat, VisionError> {
+    let pixels: Vec<opencv::core::Vec3b> = image
+        .pixels
+        .chunks_exact(3)
+        .map(|pixel| opencv::core::Vec3b::from([pixel[0], pixel[1], pixel[2]]))
+        .collect();
+    let view = Mat::new_rows_cols_with_data(image.height, image.width, &pixels)
+        .map_err(VisionError::OpenCv)?;
+    view.try_clone().map_err(VisionError::OpenCv)
+}
+
 fn fits(needle_width: i32, needle_height: i32, hay_width: i32, hay_height: i32) -> bool {
     needle_width > 0
         && needle_height > 0
@@ -648,5 +840,61 @@ mod tests {
         let peak = find_peak(&hay, &needle, &MatchOptions::default()).unwrap();
         assert_eq!((peak.x, peak.y), (640, 480));
         assert!((peak.confidence - 1.0).abs() < 1e-5);
+    }
+
+    fn color_pattern() -> (BgrImage, BgrImage) {
+        let mut pixels = vec![0u8; 8 * 6 * 3];
+        for row in 0..6 {
+            for col in 0..8 {
+                let tone = ((row * 3 + col * 5) % 180) as u8;
+                let at = ((row * 8 + col) * 3) as usize;
+                pixels[at] = tone;
+                pixels[at + 1] = 255 - tone;
+                pixels[at + 2] = tone / 2 + 40;
+            }
+        }
+        let needle = BgrImage::new(8, 6, pixels).unwrap();
+        let mut hay = BgrImage::filled(40, 30, 30, 30, 30).unwrap();
+        hay.paste(&needle, 10, 4);
+        (needle, hay)
+    }
+
+    #[test]
+    fn equal_channels_are_grayscale_and_a_color_gap_is_not() {
+        let gray = BgrImage::filled(4, 4, 40, 40, 40).unwrap();
+        assert_eq!(mean_channel_spread(&gray), 0.0);
+        assert!(is_effectively_grayscale(&gray));
+        let mut color = gray.clone();
+        color.pixels[0] = 0;
+        color.pixels[1] = 0;
+        color.pixels[2] = 255;
+        assert!(mean_channel_spread(&color) > GRAYSCALE_MAX_MEAN_CHANNEL_SPREAD);
+        assert!(!is_effectively_grayscale(&color));
+    }
+
+    #[test]
+    fn a_color_template_matches_its_color_copy() {
+        let (needle, hay) = color_pattern();
+        let peak = find_peak_bgr(&hay, &needle, &MatchOptions::default()).unwrap();
+        assert_eq!((peak.x, peak.y), (10, 4));
+        assert!((peak.confidence - 1.0).abs() < 1e-5);
+        assert!(!region_is_grayscale(&hay, &peak));
+        let gray = to_gray(&hay).unwrap();
+        let mut desaturated = BgrImage::filled(hay.width, hay.height, 0, 0, 0).unwrap();
+        for (index, tone) in gray.pixels.iter().enumerate() {
+            let at = index * 3;
+            desaturated.pixels[at..at + 3].fill(*tone);
+        }
+        assert!(region_is_grayscale(
+            &desaturated,
+            &MatchHit {
+                x: 10,
+                y: 4,
+                width: 8,
+                height: 6,
+                found: true,
+                ..MatchHit::default()
+            }
+        ));
     }
 }

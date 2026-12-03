@@ -1,5 +1,8 @@
 use pipbong_model::{Block, ClickBlock, ImageFindBlock, KeyPressBlock, TextBlock, WaitBlock};
-use pipbong_vision::{find_all, find_peak, meets_threshold, GrayImage, MatchHit, MatchOptions};
+use pipbong_vision::{
+    find_all, find_all_bgr, find_peak, find_peak_bgr, is_effectively_grayscale, meets_threshold,
+    region_is_grayscale, to_gray, BgrImage, GrayImage, MatchHit, MatchOptions,
+};
 
 use crate::context::{regions_overlap, ProgressKind, RunContext, RunEvent};
 use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
@@ -467,6 +470,9 @@ fn poll_image_find<P: Platform>(
         ImageFindSources::MissingFile(message) => {
             return plain_find_failure(message, block.threshold);
         }
+        ImageFindSources::Color(images) => {
+            return poll_color_image_find(block, ctx, platform, images);
+        }
         ImageFindSources::Ready(images) => images,
     };
     if templates.is_empty() {
@@ -545,6 +551,104 @@ fn poll_image_find<P: Platform>(
             };
         }
 
+        ctx.events.push(RunEvent::Progress {
+            index: ctx.active_block,
+            kind: ProgressKind::ImageFindMiss,
+        });
+        if miss_limit_reached(max_misses, &mut misses) {
+            return FindResult {
+                matched: false,
+                message: "화면에서 찾지 못함".into(),
+                detection_failed: true,
+                confidence: best_confidence,
+                threshold: block.threshold,
+                point: if best_found { best_point } else { None },
+                screen_point: None,
+                poll_attempts: polls,
+                match_duration_ms: match_work_ms,
+            };
+        }
+        if !sleep_unless_stopped(platform, ctx, block.poll_interval_ms) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+    }
+}
+
+fn poll_color_image_find<P: Platform>(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    templates: Vec<BgrImage>,
+) -> FindResult {
+    if templates.is_empty() {
+        return plain_find_failure("템플릿이 없습니다", block.threshold);
+    }
+    let options = MatchOptions {
+        threshold: block.threshold,
+        multi_scale: block.multi_scale,
+        min_scale: block.min_scale,
+        max_scale: block.max_scale,
+        ..MatchOptions::default()
+    };
+    let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
+    let max_misses = effective_max_misses(block, ctx.max_miss_attempts, monitor);
+    let require_all = block.template_match_mode == "All";
+    let mut misses = 0i64;
+    let mut polls = 0i64;
+    let mut match_work_ms = 0i64;
+
+    loop {
+        polls += 1;
+        ctx.poll_attempt = polls;
+        if ctx.stop || !wait_while_paused(ctx, platform) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+        let started = platform.now_ms();
+        let haystack = platform.capture_color_image_find(block, ctx);
+        if ctx.stop {
+            match_work_ms += (platform.now_ms() - started).max(0);
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+        let mut best_confidence = 0.0;
+        let mut best_point = None;
+        let mut best_found = false;
+        let mut matched = None;
+        if let Some(haystack) = haystack
+            .as_ref()
+            .filter(|image| !image.pixels.is_empty() && !is_mostly_black_bgr(image))
+        {
+            if let Ok(scan) = scan_color(haystack, &templates, block, &options, require_all, ctx) {
+                matched = scan.selected;
+                if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
+                    best_found = peak.found;
+                    best_confidence = if peak.found { peak.confidence } else { 0.0 };
+                    if peak.found {
+                        best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                    }
+                }
+            }
+        }
+        match_work_ms += (platform.now_ms() - started).max(0);
+        if let Some(selected) = matched {
+            for rect in &selected.rects {
+                ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
+            }
+            ctx.events.push(RunEvent::Progress {
+                index: ctx.active_block,
+                kind: ProgressKind::ImageFindSuccess,
+            });
+            return FindResult {
+                matched: true,
+                message: selected.message,
+                detection_failed: false,
+                confidence: selected.confidence,
+                threshold: block.threshold,
+                point: Some(selected.point),
+                screen_point: Some(selected.point),
+                poll_attempts: polls,
+                match_duration_ms: match_work_ms,
+            };
+        }
         ctx.events.push(RunEvent::Progress {
             index: ctx.active_block,
             kind: ProgressKind::ImageFindMiss,
@@ -688,6 +792,205 @@ fn try_select(
     })
 }
 
+fn scan_color(
+    haystack: &BgrImage,
+    templates: &[BgrImage],
+    block: &ImageFindBlock,
+    options: &MatchOptions,
+    require_all: bool,
+    ctx: &mut RunContext,
+) -> Result<Scan, pipbong_vision::VisionError> {
+    let mut hits = Vec::new();
+    let mut miss = None;
+    for (index, template) in templates.iter().enumerate() {
+        let attempt = try_select_color(haystack, template, block, options, ctx)?;
+        if let Some(selected) = attempt.selected {
+            hits.push((index, selected.0, selected.1));
+            if !require_all {
+                break;
+            }
+        } else {
+            note_miss(&mut miss, &attempt.peak);
+        }
+    }
+    if hits.is_empty() || (require_all && hits.len() != templates.len()) {
+        return Ok(Scan {
+            selected: None,
+            miss,
+        });
+    }
+    let (index, peak, all) = &hits[0];
+    let mut message = format!(
+        "화면에서 찾음 · 일치도 {:.2} · ({},{}) [{}]",
+        peak.confidence,
+        peak.center_x,
+        peak.center_y,
+        template_file_name(block, *index)
+    );
+    message.push_str(&rank_suffix(peak, all));
+    if require_all && templates.len() > 1 {
+        message.push_str(&format!(" (모두 {}개", templates.len()));
+        for (_, hit, _) in &hits {
+            message.push_str(&format!(", {}", hit.confidence));
+        }
+        message.push(')');
+    }
+    Ok(Scan {
+        selected: Some(SelectedMatch {
+            message,
+            confidence: peak.confidence,
+            point: (i64::from(peak.center_x), i64::from(peak.center_y)),
+            rects: hits
+                .iter()
+                .map(|(_, hit, _)| (hit.x, hit.y, hit.width, hit.height))
+                .collect(),
+        }),
+        miss,
+    })
+}
+
+struct ColorRules {
+    use_bgr: bool,
+    require_gray: bool,
+    require_color: bool,
+}
+
+fn color_rules(mode: &str, template_is_gray: bool) -> ColorRules {
+    let grayscale_mode = mode == "Grayscale";
+    let color_mode = mode == "Color";
+    ColorRules {
+        use_bgr: !template_is_gray && !grayscale_mode,
+        require_gray: if grayscale_mode {
+            true
+        } else if color_mode {
+            false
+        } else {
+            template_is_gray
+        },
+        require_color: !template_is_gray && !grayscale_mode,
+    }
+}
+
+fn passes_color(haystack: &BgrImage, hit: &MatchHit, rules: &ColorRules) -> bool {
+    if !hit.found || haystack.pixels.is_empty() {
+        return false;
+    }
+    let gray_region = region_is_grayscale(haystack, hit);
+    if rules.require_gray && !gray_region {
+        return false;
+    }
+    if rules.require_color && gray_region {
+        return false;
+    }
+    true
+}
+
+fn apply_color_filter(
+    haystack: &BgrImage,
+    peak: &mut MatchHit,
+    matches: &mut Vec<MatchHit>,
+    rules: &ColorRules,
+) {
+    if rules.require_gray {
+        matches.retain(|hit| region_is_grayscale(haystack, hit));
+        if matches.is_empty() {
+            if peak.found && !region_is_grayscale(haystack, peak) {
+                *peak = MatchHit::default();
+            }
+        } else if let Some(best) = best_color_match(matches) {
+            *peak = best;
+        }
+    }
+    if rules.require_color {
+        matches.retain(|hit| !region_is_grayscale(haystack, hit));
+        if matches.is_empty() {
+            if peak.found && region_is_grayscale(haystack, peak) {
+                *peak = MatchHit::default();
+            }
+        } else if let Some(best) = best_color_match(matches) {
+            *peak = best;
+        }
+    }
+}
+
+fn best_color_match(matches: &[MatchHit]) -> Option<MatchHit> {
+    let mut best: Option<MatchHit> = None;
+    for hit in matches.iter().filter(|hit| hit.found) {
+        let replace = match best {
+            Some(current) => hit.confidence > current.confidence,
+            None => true,
+        };
+        if replace {
+            best = Some(*hit);
+        }
+    }
+    best
+}
+
+fn try_select_color(
+    haystack: &BgrImage,
+    template: &BgrImage,
+    block: &ImageFindBlock,
+    options: &MatchOptions,
+    ctx: &mut RunContext,
+) -> Result<Attempt, pipbong_vision::VisionError> {
+    let rules = color_rules(
+        &block.template_color_mode,
+        is_effectively_grayscale(template),
+    );
+    let mut peak = if rules.use_bgr {
+        find_peak_bgr(haystack, template, options)?
+    } else {
+        find_peak(&to_gray(haystack)?, &to_gray(template)?, options)?
+    };
+    if !peak.found || !meets_threshold(peak.confidence, options.threshold) {
+        return Ok(Attempt {
+            peak,
+            selected: None,
+        });
+    }
+    if !ctx.has_consumed_matches() {
+        if !passes_color(haystack, &peak, &rules) {
+            return Ok(Attempt {
+                peak,
+                selected: None,
+            });
+        }
+        return Ok(Attempt {
+            peak,
+            selected: Some((peak, Vec::new())),
+        });
+    }
+    let mut all = if rules.use_bgr {
+        find_all_bgr(haystack, template, options)?
+    } else {
+        find_all(&to_gray(haystack)?, &to_gray(template)?, options)?
+    };
+    apply_color_filter(haystack, &mut peak, &mut all, &rules);
+    if all.is_empty() {
+        return Ok(Attempt {
+            peak,
+            selected: None,
+        });
+    }
+    let enforce_skip = count_distinct(&all) > 1;
+    let chosen = all.iter().copied().find(|hit| {
+        hit.found
+            && (!enforce_skip || !ctx.match_region_consumed(hit.x, hit.y, hit.width, hit.height))
+    });
+    if let Some(hit) = chosen {
+        return Ok(Attempt {
+            peak,
+            selected: Some((hit, all)),
+        });
+    }
+    ctx.log("같은 위치는 이미 사용함 — 다른 곳을 찾는 중");
+    Ok(Attempt {
+        peak,
+        selected: None,
+    })
+}
+
 fn note_miss(best: &mut Option<MatchHit>, peak: &MatchHit) {
     if !peak.found {
         return;
@@ -752,6 +1055,33 @@ fn miss_limit_reached(max_misses: i64, misses: &mut i64) -> bool {
     }
     *misses += 1;
     *misses >= max_misses
+}
+
+fn is_mostly_black_bgr(image: &BgrImage) -> bool {
+    if image.width <= 0 || image.height <= 0 || image.pixels.is_empty() {
+        return true;
+    }
+    let step = 1.max(image.width.min(image.height) / 64);
+    let mut sum = 0.0;
+    let mut count = 0i32;
+    let mut y = 0;
+    while y < image.height {
+        let mut x = 0;
+        while x < image.width {
+            let index = ((y * image.width + x) * 3) as usize;
+            if let (Some(b), Some(g), Some(r)) = (
+                image.pixels.get(index),
+                image.pixels.get(index + 1),
+                image.pixels.get(index + 2),
+            ) {
+                sum += f64::from((u16::from(*b) + u16::from(*g) + u16::from(*r)) / 3);
+                count += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    count == 0 || sum / f64::from(count) < 8.0
 }
 
 fn is_mostly_black(image: &GrayImage) -> bool {

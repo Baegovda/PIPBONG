@@ -469,7 +469,7 @@ mod tests {
     use crate::platform::{ClickKind, FindResult, ImageFindSources, TextUnit};
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
-    use pipbong_vision::GrayImage;
+    use pipbong_vision::{BgrImage, GrayImage};
     use std::collections::VecDeque;
 
     struct Script {
@@ -1153,6 +1153,109 @@ mod tests {
             .events
             .iter()
             .any(|event| matches!(event, RunEvent::Log(_))));
+    }
+
+    #[test]
+    fn color_templates_reject_a_gray_or_saturated_scene() {
+        let (needle, color_hay) = color_scene();
+        let mut block = image_block();
+        block.template_color_mode = "Auto".into();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut ColorFrames {
+                templates: vec![needle.clone()],
+                frames: VecDeque::from(vec![color_hay.clone()]),
+            },
+        );
+        assert!(result.success, "{}", result.message);
+        assert_eq!(
+            finished_message(&ctx),
+            "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]"
+        );
+
+        let mut gray_block = block.clone();
+        gray_block.template_color_mode = "Grayscale".into();
+        let gray_workflow = Workflow {
+            blocks: vec![Block::ImageFind(gray_block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let result = run(
+            &gray_workflow,
+            &mut ctx,
+            &mut ColorFrames {
+                templates: vec![needle.clone()],
+                frames: VecDeque::from(vec![color_hay.clone()]),
+            },
+        );
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(ctx.detection_failed);
+
+        let mut washed = BgrImage::filled(color_hay.width, color_hay.height, 0, 0, 0).unwrap();
+        let gray = pipbong_vision::to_gray(&color_hay).unwrap();
+        for (index, tone) in gray.pixels.iter().enumerate() {
+            washed.pixels[index * 3..index * 3 + 3].fill(*tone);
+        }
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut ColorFrames {
+                templates: vec![needle],
+                frames: VecDeque::from(vec![washed]),
+            },
+        );
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(ctx.detection_failed);
+    }
+
+    struct ColorFrames {
+        templates: Vec<BgrImage>,
+        frames: VecDeque<BgrImage>,
+    }
+
+    impl Platform for ColorFrames {
+        fn image_find_sources(&mut self, block: &ImageFindBlock) -> Option<ImageFindSources> {
+            if block.templates.iter().all(|path| path.is_empty()) {
+                return Some(ImageFindSources::NoTemplates);
+            }
+            Some(ImageFindSources::Color(self.templates.clone()))
+        }
+
+        fn capture_color_image_find(
+            &mut self,
+            _block: &ImageFindBlock,
+            _ctx: &mut RunContext,
+        ) -> Option<BgrImage> {
+            self.frames.pop_front()
+        }
+    }
+
+    fn color_scene() -> (BgrImage, BgrImage) {
+        let mut pixels = vec![0u8; 8 * 6 * 3];
+        for row in 0..6 {
+            for col in 0..8 {
+                let tone = ((row * 3 + col * 5) % 180) as u8;
+                let at = ((row * 8 + col) * 3) as usize;
+                pixels[at] = tone;
+                pixels[at + 1] = 255 - tone;
+                pixels[at + 2] = tone / 2 + 40;
+            }
+        }
+        let needle = BgrImage::new(8, 6, pixels).unwrap();
+        let mut hay = BgrImage::filled(40, 30, 30, 30, 30).unwrap();
+        hay.paste(&needle, 10, 4);
+        (needle, hay)
     }
 
     fn two_copies() -> (GrayImage, GrayImage) {
