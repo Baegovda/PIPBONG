@@ -482,16 +482,13 @@ fn execute_click<P: Platform>(
     }
     let applied = press_click_modifiers(block, ctx, platform);
     if block.target == "CurrentPosition" {
-        platform.click(click_command(ClickKind::CursorClick, 0, 0, block), ctx);
+        emit_repeated_clicks(block, ClickKind::CursorClick, 0, 0, ctx, platform);
         release_click_modifiers(block, applied, ctx, platform);
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
     let (click_x, click_y) = click_screen_point(block, ctx, x, y);
-    platform.click(
-        click_command(ClickKind::Click, click_x, click_y, block),
-        ctx,
-    );
+    emit_repeated_clicks(block, ClickKind::Click, click_x, click_y, ctx, platform);
     release_click_modifiers(block, applied, ctx, platform);
     if block.use_client_coordinates {
         maybe_pointer(ctx, Some((x, y)));
@@ -642,6 +639,38 @@ fn click_is_tap(action: &str) -> bool {
 
 fn click_presses_modifiers(action: &str) -> bool {
     click_is_tap(action) || action == "Down"
+}
+
+/// A tap repeats the button. Down and Up send the button once. A wheel always
+/// repeats, even when the action is hold or release. Modifiers stay outside this loop.
+fn emit_repeated_clicks<P: Platform>(
+    block: &ClickBlock,
+    kind: ClickKind,
+    x: i64,
+    y: i64,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) {
+    let times = click_times(block);
+    for _ in 0..times {
+        let mut command = click_command(kind, x, y, block);
+        command.count = 1;
+        platform.click(command, ctx);
+    }
+}
+
+fn click_times(block: &ClickBlock) -> i64 {
+    if is_wheel(&block.button) {
+        return block.count.max(0);
+    }
+    if block.action == "Down" || block.action == "Up" {
+        return 1;
+    }
+    block.count.max(0)
+}
+
+fn is_wheel(button: &str) -> bool {
+    button == "WheelUp" || button == "WheelDown"
 }
 
 fn click_command(kind: ClickKind, x: i64, y: i64, block: &ClickBlock) -> ClickCommand {
