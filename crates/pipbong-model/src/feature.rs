@@ -226,7 +226,7 @@ impl Feature {
         self.trigger_cooldown_ms = snap_trigger_cooldown(ms);
     }
 
-    pub(crate) fn loop_interval_ms(&self) -> i64 {
+    pub fn loop_interval_ms(&self) -> i64 {
         self.loop_interval_ms
     }
 
