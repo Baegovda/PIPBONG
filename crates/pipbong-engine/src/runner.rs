@@ -494,6 +494,7 @@ mod tests {
         finds: VecDeque<FindResult>,
         miss_limits: Vec<i64>,
         cursor_client: VecDeque<Option<(i64, i64)>>,
+        closed_windows: HashSet<u64>,
     }
 
     impl Default for Script {
@@ -508,6 +509,7 @@ mod tests {
                 finds: VecDeque::new(),
                 miss_limits: Vec::new(),
                 cursor_client: VecDeque::new(),
+                closed_windows: HashSet::new(),
             }
         }
     }
@@ -535,6 +537,10 @@ mod tests {
 
         fn cursor_client_point(&mut self, _hwnd: u64, _ctx: &mut RunContext) -> Option<(i64, i64)> {
             self.cursor_client.pop_front().flatten()
+        }
+
+        fn target_window_open(&mut self, hwnd: u64, _ctx: &mut RunContext) -> bool {
+            hwnd != 0 && !self.closed_windows.contains(&hwnd)
         }
 
         fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
@@ -1701,6 +1707,111 @@ mod tests {
         assert!(ctx.input_pauses.is_empty());
         assert_eq!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
         assert!(ctx.key_edges.iter().any(|edge| edge.virtual_key == 0x11));
+    }
+
+    #[test]
+    fn a_closed_target_window_is_not_a_client_click() {
+        let fixed = ClickBlock {
+            target: "Fixed".into(),
+            x: 4,
+            y: 5,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 2,
+            use_client_coordinates: true,
+            ctrl: false,
+            alt: false,
+            shift: true,
+        };
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 9;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(fixed)],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            closed_windows: HashSet::from([9]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (4,5)")
+        );
+        assert!(ctx.clicks.is_empty());
+        assert!(ctx.mouse_inputs.is_empty());
+        assert!(ctx.client_buttons.is_empty());
+        assert!(ctx.mouse_moves.is_empty());
+        assert!(ctx.key_edges.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 9;
+        let move_only = ClickBlock {
+            target: "Fixed".into(),
+            x: 4,
+            y: 5,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "MoveOnly".into(),
+            count: 1,
+            use_client_coordinates: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(move_only)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("커서만 이동 · (4,5)")
+        );
+        assert!(ctx.mouse_moves.is_empty());
+        assert!(ctx.clicks.is_empty());
+
+        let tap = ClickBlock {
+            target: "CurrentPosition".into(),
+            x: 0,
+            y: 0,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 1,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 9;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert!(ctx.client_buttons.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 2);
+        assert_eq!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
+
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 9;
+        ctx.has_last_match = true;
+        ctx.last_match = (5, 6);
+        let workflow = Workflow {
+            blocks: vec![click_last_match(true, 1, 2)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (6, 8));
     }
 
     #[test]

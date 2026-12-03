@@ -186,6 +186,11 @@ pub trait Platform {
         None
     }
 
+    /// A non-zero handle whose window still exists. A closed window is not a click target.
+    fn target_window_open(&mut self, hwnd: u64, _ctx: &mut RunContext) -> bool {
+        hwnd != 0
+    }
+
     fn find(&mut self, _block: &ImageFindBlock, _ctx: &mut RunContext) -> FindResult {
         FindResult::miss()
     }

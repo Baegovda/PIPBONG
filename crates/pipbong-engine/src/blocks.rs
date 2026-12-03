@@ -538,15 +538,17 @@ fn execute_click<P: Platform>(
     let (x, y) = click_message_point(block, ctx);
     if block.action == "MoveOnly" {
         if block.use_client_coordinates && ctx.target_hwnd != 0 {
-            record_client_mouse_move(block, ctx, platform, x, y);
+            if platform.target_window_open(ctx.target_hwnd, ctx) {
+                record_client_mouse_move(block, ctx, platform, x, y);
+            }
         } else {
             platform.click(click_command(ClickKind::Move, x, y, block), ctx);
         }
         return BlockOutcome::plain(true, format!("커서만 이동 · ({x},{y})"));
     }
-    let applied = press_click_modifiers(block, ctx, platform);
     if block.target == "CurrentPosition" {
-        if uses_client_cursor_tap(block, ctx) {
+        let applied = press_click_modifiers(block, ctx, platform);
+        if uses_client_cursor_tap(block, ctx) && platform.target_window_open(ctx.target_hwnd, ctx) {
             emit_client_cursor_taps(block, ctx, platform);
         } else {
             emit_repeated_clicks(block, ClickKind::CursorClick, 0, 0, ctx, platform);
@@ -555,6 +557,13 @@ fn execute_click<P: Platform>(
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
+    if fixed_client_into_closed_window(block, ctx, platform) {
+        if block.use_client_coordinates {
+            maybe_pointer(ctx, Some((x, y)));
+        }
+        return BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"));
+    }
+    let applied = press_click_modifiers(block, ctx, platform);
     let (click_x, click_y) = click_screen_point(block, ctx, x, y);
     if places_screen_cursor(&block.button, &block.action) {
         ctx.note_screen_cursor(click_x, click_y);
@@ -731,6 +740,20 @@ fn release_click_modifiers<P: Platform>(
     if applied.0 {
         emit_modifier(ctx, platform, 0x11, false);
     }
+}
+
+/// A fixed client click into a handle that is no longer a window sends nothing.
+/// Last-match clicks keep the screen path. The block still reports success.
+fn fixed_client_into_closed_window<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> bool {
+    block.target != "LastMatch"
+        && block.target != "CurrentPosition"
+        && block.use_client_coordinates
+        && ctx.target_hwnd != 0
+        && !platform.target_window_open(ctx.target_hwnd, ctx)
 }
 
 fn uses_client_cursor_tap(block: &ClickBlock, ctx: &RunContext) -> bool {
