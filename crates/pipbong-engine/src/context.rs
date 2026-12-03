@@ -103,6 +103,10 @@ pub enum RunEvent {
 pub struct RunContext {
     pub stop: bool,
     pub paused: bool,
+    /// Low bit is the pause flag. Every change adds 2 so an older lease cannot resume.
+    pub pause_state: u64,
+    /// Called after each untracked release, once the pause bit is already published.
+    pub release_hook: Option<fn(&mut RunContext)>,
     pub nesting_depth: i64,
     pub detection_failed: bool,
     pub has_last_match: bool,
@@ -221,6 +225,8 @@ impl Default for RunContext {
         Self {
             stop: false,
             paused: false,
+            pause_state: 0,
+            release_hook: None,
             nesting_depth: 0,
             detection_failed: false,
             has_last_match: false,
@@ -274,6 +280,53 @@ impl Default for RunContext {
 }
 
 impl RunContext {
+    /// Publish the pause bit before releasing keys this run still holds.
+    /// Setting pause again, or clearing it, does not release.
+    pub fn set_paused(&mut self, paused: bool) {
+        let previous = self.pause_state;
+        self.publish_pause(paused);
+        if previous & 1 == 0 && paused {
+            self.release_tracked_input();
+        }
+    }
+
+    /// Flip the pause bit. Releasing held keys happens only when the flip enters pause.
+    pub fn toggle_paused(&mut self) {
+        let previous = self.pause_state;
+        self.publish_pause(previous & 1 == 0);
+        if previous & 1 == 0 {
+            self.release_tracked_input();
+        }
+    }
+
+    /// Pause once and return the new word. A context that is already paused returns nothing.
+    pub fn pause_if_running(&mut self) -> Option<u64> {
+        if self.pause_state & 1 != 0 {
+            return None;
+        }
+        let token = self.publish_pause(true);
+        self.release_tracked_input();
+        Some(token)
+    }
+
+    /// Clear pause only when `token` is still the current word. A later pause or toggle wins.
+    pub fn resume_if_pause_unchanged(&mut self, mut token: u64) -> bool {
+        if token & 1 == 0 || self.pause_state != token {
+            return false;
+        }
+        token = token.wrapping_add(2) & !1;
+        self.pause_state = token;
+        self.paused = false;
+        true
+    }
+
+    fn publish_pause(&mut self, paused: bool) -> u64 {
+        let next = (self.pause_state.wrapping_add(2) & !1) | u64::from(paused);
+        self.pause_state = next;
+        self.paused = paused;
+        next
+    }
+
     /// Remember the modifiers already down. A later call keeps the first snapshot.
     pub fn begin_input_session(&mut self, modifiers: ModifierDown) {
         if self.input_session_active {
@@ -375,6 +428,9 @@ impl RunContext {
                 virtual_key: normalized,
                 down: false,
             });
+            if let Some(hook) = self.release_hook {
+                hook(self);
+            }
         }
     }
 
@@ -545,6 +601,79 @@ pub(crate) fn regions_overlap(left: (i32, i32, i32, i32), right: (i32, i32, i32,
     // OpenCV 4 `Rect::operator&` reports an empty rect unless both spans are
     // positive. A box sitting fully to the right and below another is not an overlap.
     intersection_span(ax, aw, bx, bw) > 0 && intersection_span(ay, ah, by, bh) > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note_b_during_release(ctx: &mut RunContext) {
+        let key = b'B' as i64;
+        if ctx.paused && !ctx.ever_injected_key(key) {
+            ctx.synthetic_keys.insert(key);
+            ctx.note_tracked_key(key, true);
+        }
+    }
+
+    #[test]
+    fn pause_is_published_before_the_held_key_is_released() {
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
+        ctx.release_hook = Some(note_b_during_release);
+        let key = b'A' as i64;
+        ctx.synthetic_keys.insert(key);
+        ctx.note_tracked_key(key, true);
+        ctx.set_paused(true);
+        assert!(ctx.paused);
+        assert_eq!(ctx.pause_state, 3);
+        assert_eq!(
+            ctx.key_edges,
+            vec![KeyEdge {
+                virtual_key: key,
+                down: false
+            }]
+        );
+        assert!(ctx.synthetic_keys.contains(&(b'B' as i64)));
+        assert!(!ctx.synthetic_keys.contains(&key));
+        assert!(ctx.ever_injected_key(key));
+        assert_eq!(ctx.synthetic_suppress_until(key), Some(300));
+        ctx.set_paused(true);
+        assert_eq!(ctx.key_edges.len(), 1);
+        assert_eq!(ctx.pause_state, 5);
+        ctx.release_tracked_input();
+        ctx.end_input_session();
+        assert_eq!(ctx.key_edges.len(), 2);
+        assert!(!ctx.ever_injected_key(key));
+        assert!(ctx.synthetic_keys.is_empty());
+    }
+
+    #[test]
+    fn pause_lease_loses_to_a_later_pause() {
+        let mut ctx = RunContext::default();
+        let first = ctx.pause_if_running();
+        assert_eq!(first, Some(3));
+        assert!(ctx.paused);
+        assert_eq!(ctx.pause_if_running(), None);
+        assert!(ctx.resume_if_pause_unchanged(3));
+        assert!(!ctx.paused);
+        assert!(!ctx.resume_if_pause_unchanged(3));
+
+        let manual = ctx.pause_if_running();
+        assert_eq!(manual, Some(7));
+        ctx.set_paused(true);
+        assert_eq!(ctx.pause_state, 9);
+        assert!(!ctx.resume_if_pause_unchanged(7));
+        assert!(ctx.paused);
+
+        ctx.set_paused(false);
+        let toggled = ctx.pause_if_running();
+        assert_eq!(toggled, Some(13));
+        ctx.toggle_paused();
+        ctx.toggle_paused();
+        assert_eq!(ctx.pause_state, 17);
+        assert!(!ctx.resume_if_pause_unchanged(13));
+        assert!(ctx.paused);
+    }
 }
 
 fn intersection_span(origin: i32, length: i32, other_origin: i32, other_length: i32) -> i32 {
