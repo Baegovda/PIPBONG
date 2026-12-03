@@ -9,6 +9,7 @@ mod matcher;
 
 pub use matcher::{
     dedupe_overlapping_top_left_first, find_all, find_all_bgr, find_peak, find_peak_bgr,
-    is_effectively_grayscale, mean_channel_spread, meets_threshold, region_is_grayscale,
-    scale_factors, to_gray, BgrImage, GrayImage, MatchHit, MatchOptions, VisionError,
+    is_effectively_grayscale, match_options_for_capture, mean_channel_spread, meets_threshold,
+    region_is_grayscale, resized_gray, scale_factors, to_gray, BgrImage, GrayImage, MatchHit,
+    MatchOptions, VisionError,
 };

@@ -481,7 +481,7 @@ mod tests {
     };
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
-    use pipbong_vision::{BgrImage, GrayImage};
+    use pipbong_vision::{resized_gray, BgrImage, GrayImage};
     use std::collections::{HashSet, VecDeque};
 
     struct Script {
@@ -2525,6 +2525,7 @@ mod tests {
         stop_after_sleeps: Option<i32>,
         deny_scoped_polls: i32,
         deny_monitor_polls: i32,
+        capture_frame: Option<(i32, i32)>,
     }
 
     impl Platform for Pixels {
@@ -2549,6 +2550,10 @@ mod tests {
                 return false;
             }
             true
+        }
+
+        fn template_capture_frame(&mut self, _path: &str) -> Option<(i32, i32)> {
+            self.capture_frame
         }
 
         fn image_find_sources(&mut self, block: &ImageFindBlock) -> Option<ImageFindSources> {
@@ -2595,6 +2600,7 @@ mod tests {
             stop_after_sleeps: None,
             deny_scoped_polls: 0,
             deny_monitor_polls: 0,
+            capture_frame: None,
         }
     }
 
@@ -3218,6 +3224,41 @@ mod tests {
         assert_eq!(result.message, "화면에서 찾지 못함");
         assert!(!ctx.has_last_match);
         assert_eq!(pixels.captures, 1);
+    }
+
+    #[test]
+    fn a_changed_capture_frame_searches_at_the_live_scale() {
+        let (needle, _) = pattern();
+        let enlarged = resized_gray(&needle, 2.0).expect("enlarged template");
+        let mut hay = GrayImage::filled(48, 36, 20).expect("haystack");
+        hay.paste(&enlarged, 8, 6);
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let frame = crate::context::TargetFrame {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 60,
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        ctx.target_frame = Some(frame);
+        let mut plain = finder(vec![needle.clone()], vec![hay.clone()]);
+        let missed = run(&workflow, &mut ctx, &mut plain);
+        assert!(!missed.success, "{}", missed.message);
+        assert!(!ctx.has_last_match);
+
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        ctx.target_frame = Some(frame);
+        let mut scaled = finder(vec![needle], vec![hay]);
+        scaled.capture_frame = Some((40, 30));
+        let found = run(&workflow, &mut ctx, &mut scaled);
+        assert!(found.success, "{}", found.message);
+        assert!(ctx.has_last_match);
+        assert!((ctx.last_match_confidence - 1.0).abs() < 1e-4);
     }
 
     #[test]

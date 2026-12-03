@@ -271,4 +271,9 @@ pub trait Platform {
     fn trigger_monitor_capture_allowed(&mut self, _ctx: &mut RunContext) -> bool {
         true
     }
+
+    /// Capture-time frame size for one template path. `None` keeps the block scale.
+    fn template_capture_frame(&mut self, _path: &str) -> Option<(i32, i32)> {
+        None
+    }
 }

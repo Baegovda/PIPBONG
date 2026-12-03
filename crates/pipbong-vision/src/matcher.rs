@@ -83,6 +83,57 @@ impl Default for MatchOptions {
     }
 }
 
+const RESOLUTION_SCALE_TOLERANCE: f64 = 0.005;
+const MIN_MATCH_SCALE: f64 = 0.1;
+const MAX_MATCH_SCALE: f64 = 4.0;
+
+/// `TemplateCaptureMetadata::matchOptionsForTemplate`.
+///
+/// A missing size, an axis outside 0.1–4, or both axes within half a percent of
+/// 1 keeps `base`. Otherwise the search center is the geometric mean of the two
+/// axis ratios. A block that is not already multi-scale searches that one scale.
+/// A multi-scale block multiplies its band by the center and clamps it.
+pub fn match_options_for_capture(
+    base: &MatchOptions,
+    capture_width: i32,
+    capture_height: i32,
+    current_width: i32,
+    current_height: i32,
+) -> MatchOptions {
+    if capture_width <= 0 || capture_height <= 0 || current_width <= 0 || current_height <= 0 {
+        return base.clone();
+    }
+    let scale_x = f64::from(current_width) / f64::from(capture_width);
+    let scale_y = f64::from(current_height) / f64::from(capture_height);
+    if scale_x < MIN_MATCH_SCALE
+        || scale_y < MIN_MATCH_SCALE
+        || scale_x > MAX_MATCH_SCALE
+        || scale_y > MAX_MATCH_SCALE
+    {
+        return base.clone();
+    }
+    if (scale_x - 1.0).abs() < RESOLUTION_SCALE_TOLERANCE
+        && (scale_y - 1.0).abs() < RESOLUTION_SCALE_TOLERANCE
+    {
+        return base.clone();
+    }
+    let center = (scale_x * scale_y).sqrt();
+    let mut adjusted = base.clone();
+    adjusted.reference_scale = center;
+    adjusted.resolution_compensate = true;
+    adjusted.multi_scale = true;
+    if base.multi_scale {
+        adjusted.min_scale = (base.min_scale * center).max(MIN_MATCH_SCALE);
+        adjusted.max_scale = (adjusted.min_scale + 0.01)
+            .max(base.max_scale * center)
+            .min(MAX_MATCH_SCALE);
+    } else {
+        adjusted.min_scale = center.max(MIN_MATCH_SCALE);
+        adjusted.max_scale = adjusted.min_scale;
+    }
+    adjusted
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchHit {
     pub x: i32,
@@ -470,6 +521,14 @@ fn scaled_needles(needle: &GrayImage, factors: &[f64]) -> Result<Vec<Mat>, Visio
         scaled.push(resized);
     }
     Ok(scaled)
+}
+
+/// Resize with the same interpolation the matcher uses for a template scale.
+pub fn resized_gray(image: &GrayImage, scale: f64) -> Result<GrayImage, VisionError> {
+    let scaled = scaled_needles(image, &[scale])?;
+    let mat = &scaled[0];
+    let bytes = mat.data_bytes().map_err(VisionError::OpenCv)?;
+    GrayImage::new(mat.cols(), mat.rows(), bytes.to_vec())
 }
 
 fn owned_gray(image: &GrayImage) -> Result<Mat, VisionError> {
@@ -896,5 +955,51 @@ mod tests {
                 ..MatchHit::default()
             }
         ));
+    }
+
+    #[test]
+    fn capture_scale_uses_one_geometric_mean_unless_the_block_already_sweeps() {
+        let base = MatchOptions::default();
+        let same = match_options_for_capture(&base, 40, 30, 40, 30);
+        assert!(!same.resolution_compensate);
+        assert!((same.reference_scale - 1.0).abs() < 1e-12);
+
+        let near = match_options_for_capture(&base, 1000, 1000, 1004, 1004);
+        assert!(!near.resolution_compensate);
+
+        let wide = match_options_for_capture(&base, 10, 30, 80, 30);
+        assert!(!wide.resolution_compensate);
+        assert!((wide.min_scale - base.min_scale).abs() < 1e-12);
+
+        let doubled = match_options_for_capture(&base, 40, 30, 80, 60);
+        assert!(doubled.resolution_compensate);
+        assert!(doubled.multi_scale);
+        assert!((doubled.reference_scale - 2.0).abs() < 1e-12);
+        assert!((doubled.min_scale - 2.0).abs() < 1e-12);
+        assert!((doubled.max_scale - 2.0).abs() < 1e-12);
+
+        let mut sweeping = base.clone();
+        sweeping.multi_scale = true;
+        sweeping.min_scale = 0.9;
+        sweeping.max_scale = 1.1;
+        let band = match_options_for_capture(&sweeping, 40, 30, 80, 60);
+        assert!((band.min_scale - 1.8).abs() < 1e-12);
+        assert!((band.max_scale - 2.2).abs() < 1e-12);
+        assert!((band.reference_scale - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_doubled_window_matches_the_enlarged_copy_only_at_the_capture_scale() {
+        let needle = sample_needle();
+        let enlarged = resized_gray(&needle, 2.0).unwrap();
+        let mut hay = GrayImage::filled(40, 30, 40).unwrap();
+        hay.paste(&enlarged, 4, 4);
+        let plain = find_peak(&hay, &needle, &MatchOptions::default()).unwrap();
+        assert!(plain.confidence < 0.85, "{}", plain.confidence);
+        let scaled = match_options_for_capture(&MatchOptions::default(), 40, 30, 80, 60);
+        let hit = find_peak(&hay, &needle, &scaled).unwrap();
+        assert!(hit.found, "{}", hit.confidence);
+        assert!((hit.scale - 2.0).abs() < 1e-9);
+        assert!((hit.confidence - 1.0).abs() < 1e-4);
     }
 }

@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use pipbong_model::{Block, ClickBlock, ImageFindBlock, KeyPressBlock, TextBlock, WaitBlock};
 use pipbong_vision::{
-    find_all, find_all_bgr, find_peak, find_peak_bgr, is_effectively_grayscale, meets_threshold,
-    region_is_grayscale, to_gray, BgrImage, GrayImage, MatchHit, MatchOptions,
+    find_all, find_all_bgr, find_peak, find_peak_bgr, is_effectively_grayscale,
+    match_options_for_capture, meets_threshold, region_is_grayscale, to_gray, BgrImage, GrayImage,
+    MatchHit, MatchOptions,
 };
 
 use crate::context::{
@@ -1170,6 +1171,32 @@ fn execute_image_find<P: Platform>(
     }
 }
 
+fn capture_scaled_options<P: Platform>(
+    platform: &mut P,
+    block: &ImageFindBlock,
+    base: &MatchOptions,
+    count: usize,
+    ctx: &RunContext,
+) -> Vec<MatchOptions> {
+    let current = ctx
+        .target_frame
+        .filter(|frame| frame.width > 0 && frame.height > 0);
+    (0..count)
+        .map(|index| {
+            let Some(frame) = current else {
+                return base.clone();
+            };
+            let Some(path) = block.templates.get(index).filter(|path| !path.is_empty()) else {
+                return base.clone();
+            };
+            let Some((width, height)) = platform.template_capture_frame(path) else {
+                return base.clone();
+            };
+            match_options_for_capture(base, width, height, frame.width, frame.height)
+        })
+        .collect()
+}
+
 fn poll_image_find<P: Platform>(
     block: &ImageFindBlock,
     ctx: &mut RunContext,
@@ -1208,6 +1235,7 @@ fn poll_image_find<P: Platform>(
         max_scale: block.max_scale,
         ..MatchOptions::default()
     };
+    let per_template = capture_scaled_options(platform, block, &options, templates.len(), ctx);
     let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
     if !monitor {
         if let Some(replay) = replay_remembered(block, ctx, 0, 0) {
@@ -1259,7 +1287,7 @@ fn poll_image_find<P: Platform>(
                         continue;
                     }
                     let Ok(scan) =
-                        scan_templates(&view, &templates, block, &options, require_all, ctx)
+                        scan_templates(&view, &templates, block, &per_template, require_all, ctx)
                     else {
                         continue;
                     };
@@ -1283,7 +1311,7 @@ fn poll_image_find<P: Platform>(
                 }
             } else if let Some(view) = search_gray(image, block, ctx) {
                 if let Ok(scan) =
-                    scan_templates(&view, &templates, block, &options, require_all, ctx)
+                    scan_templates(&view, &templates, block, &per_template, require_all, ctx)
                 {
                     matched = scan.selected;
                     if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
@@ -1306,7 +1334,7 @@ fn poll_image_find<P: Platform>(
                     image,
                     &templates,
                     block,
-                    &options,
+                    &per_template,
                     &selected,
                     ctx,
                     view_offset,
@@ -1372,6 +1400,7 @@ fn poll_color_image_find<P: Platform>(
         max_scale: block.max_scale,
         ..MatchOptions::default()
     };
+    let per_template = capture_scaled_options(platform, block, &options, templates.len(), ctx);
     let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
     if !monitor {
         if let Some(replay) = replay_remembered(block, ctx, 0, 0) {
@@ -1421,7 +1450,8 @@ fn poll_color_image_find<P: Platform>(
                     if is_mostly_black_bgr(&view) {
                         continue;
                     }
-                    let Ok(scan) = scan_color(&view, &templates, block, &options, require_all, ctx)
+                    let Ok(scan) =
+                        scan_color(&view, &templates, block, &per_template, require_all, ctx)
                     else {
                         continue;
                     };
@@ -1444,7 +1474,9 @@ fn poll_color_image_find<P: Platform>(
                     }
                 }
             } else if let Some(view) = search_color(image, block, ctx) {
-                if let Ok(scan) = scan_color(&view, &templates, block, &options, require_all, ctx) {
+                if let Ok(scan) =
+                    scan_color(&view, &templates, block, &per_template, require_all, ctx)
+                {
                     matched = scan.selected;
                     if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
                         best_found = peak.found;
@@ -1465,14 +1497,22 @@ fn poll_color_image_find<P: Platform>(
                     image,
                     &templates,
                     block,
-                    &options,
+                    &per_template,
                     &selected,
                     ctx,
                     view_offset,
                 );
             } else if remember_full {
                 if let Some(image) = haystack.as_ref() {
-                    remember_color(image, &templates, block, &options, &selected, ctx, (0, 0));
+                    remember_color(
+                        image,
+                        &templates,
+                        block,
+                        &per_template,
+                        &selected,
+                        ctx,
+                        (0, 0),
+                    );
                 }
             }
             return finish_found(
@@ -1540,13 +1580,16 @@ fn scan_templates(
     haystack: &GrayImage,
     templates: &[GrayImage],
     block: &ImageFindBlock,
-    options: &MatchOptions,
+    per_template: &[MatchOptions],
     require_all: bool,
     ctx: &mut RunContext,
 ) -> Result<Scan, pipbong_vision::VisionError> {
     let mut hits = Vec::new();
     let mut miss = None;
     for (index, template) in templates.iter().enumerate() {
+        let Some(options) = per_template.get(index) else {
+            continue;
+        };
         let attempt = try_select(haystack, template, options, ctx)?;
         if let Some(selected) = attempt.selected {
             hits.push((index, selected.0, selected.1));
@@ -2124,7 +2167,7 @@ fn remember_gray(
     haystack: &GrayImage,
     templates: &[GrayImage],
     block: &ImageFindBlock,
-    options: &MatchOptions,
+    per_template: &[MatchOptions],
     selected: &SelectedMatch,
     ctx: &mut RunContext,
     view_offset: (i32, i32),
@@ -2138,6 +2181,9 @@ fn remember_gray(
     let mut hits = Vec::new();
     for index in &selected.template_indexes {
         let Some(template) = templates.get(*index) else {
+            continue;
+        };
+        let Some(options) = per_template.get(*index) else {
             continue;
         };
         let Ok(found) = find_all(haystack, template, options) else {
@@ -2157,7 +2203,7 @@ fn remember_color(
     haystack: &BgrImage,
     templates: &[BgrImage],
     block: &ImageFindBlock,
-    options: &MatchOptions,
+    per_template: &[MatchOptions],
     selected: &SelectedMatch,
     ctx: &mut RunContext,
     view_offset: (i32, i32),
@@ -2171,6 +2217,9 @@ fn remember_color(
     let mut hits = Vec::new();
     for index in &selected.template_indexes {
         let Some(template) = templates.get(*index) else {
+            continue;
+        };
+        let Some(options) = per_template.get(*index) else {
             continue;
         };
         let Ok(mut found) = find_all_bgr(haystack, template, options) else {
@@ -2309,13 +2358,16 @@ fn scan_color(
     haystack: &BgrImage,
     templates: &[BgrImage],
     block: &ImageFindBlock,
-    options: &MatchOptions,
+    per_template: &[MatchOptions],
     require_all: bool,
     ctx: &mut RunContext,
 ) -> Result<Scan, pipbong_vision::VisionError> {
     let mut hits = Vec::new();
     let mut miss = None;
     for (index, template) in templates.iter().enumerate() {
+        let Some(options) = per_template.get(index) else {
+            continue;
+        };
         let attempt = try_select_color(haystack, template, block, options, ctx)?;
         if let Some(selected) = attempt.selected {
             hits.push((index, selected.0, selected.1));
