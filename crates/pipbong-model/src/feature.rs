@@ -130,11 +130,11 @@ impl Feature {
         self.repeat_count = if count < 1 { 1 } else { count };
     }
 
-    pub(crate) fn infinite_exit_after_consecutive_misses(&self) -> i64 {
+    pub fn infinite_exit_after_consecutive_misses(&self) -> i64 {
         self.infinite_exit_after_consecutive_misses
     }
 
-    pub(crate) fn set_infinite_exit_after_consecutive_misses(&mut self, count: i64) {
+    pub fn set_infinite_exit_after_consecutive_misses(&mut self, count: i64) {
         self.infinite_exit_after_consecutive_misses = count.max(0);
     }
 
@@ -230,31 +230,31 @@ impl Feature {
         self.loop_interval_ms
     }
 
-    pub(crate) fn set_loop_interval_ms(&mut self, ms: i64) {
+    pub fn set_loop_interval_ms(&mut self, ms: i64) {
         self.loop_interval_ms = snap_wait_ms(ms);
     }
 
-    pub(crate) fn loop_interval_min_ms(&self) -> i64 {
+    pub fn loop_interval_min_ms(&self) -> i64 {
         self.loop_interval_min_ms
     }
 
-    pub(crate) fn set_loop_interval_min_ms(&mut self, ms: i64) {
+    pub fn set_loop_interval_min_ms(&mut self, ms: i64) {
         self.loop_interval_min_ms = snap_wait_ms(ms);
     }
 
-    pub(crate) fn loop_interval_max_ms(&self) -> i64 {
+    pub fn loop_interval_max_ms(&self) -> i64 {
         self.loop_interval_max_ms
     }
 
-    pub(crate) fn set_loop_interval_max_ms(&mut self, ms: i64) {
+    pub fn set_loop_interval_max_ms(&mut self, ms: i64) {
         self.loop_interval_max_ms = snap_wait_ms(ms);
     }
 
-    pub(crate) fn loop_interval_random_range(&self) -> bool {
+    pub fn loop_interval_random_range(&self) -> bool {
         self.loop_interval_random_range
     }
 
-    pub(crate) fn set_loop_interval_random_range(&mut self, enabled: bool) {
+    pub fn set_loop_interval_random_range(&mut self, enabled: bool) {
         self.loop_interval_random_range = enabled;
     }
 
