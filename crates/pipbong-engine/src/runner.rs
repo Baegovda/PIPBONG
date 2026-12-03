@@ -712,6 +712,33 @@ mod tests {
         assert_eq!(ctx.clicks[0].kind, ClickKind::Click);
         assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (6, 8));
 
+        ctx.clicks.clear();
+        ctx.events.clear();
+        ctx.has_screen_point = true;
+        ctx.screen_point = (500, 400);
+        ctx.window_metrics = Some(crate::context::WindowMetrics {
+            frame: crate::context::TargetFrame {
+                x: 100,
+                y: 50,
+                width: 80,
+                height: 60,
+            },
+            client_width: 80,
+            client_height: 60,
+            client_origin: Some((100, 50)),
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        });
+        ctx.last_match = (10, 20);
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (11,22)")
+        );
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (179, 109));
+
+        ctx.last_match = (5, 6);
         let workflow = Workflow {
             blocks: vec![image(false, false)],
             loop_regions: Vec::new(),
@@ -1421,7 +1448,11 @@ mod tests {
         assert!(result.success);
         assert_eq!(ctx.last_match, (14, -1));
         assert_eq!(ctx.screen_point, (214, 107));
-        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (214, 107));
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (14,-1)")
+        );
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (214, 108));
     }
 
     #[test]

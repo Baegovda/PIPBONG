@@ -263,16 +263,7 @@ fn execute_click<P: Platform>(
     if block.target == "LastMatch" && !ctx.has_last_match {
         return BlockOutcome::plain(false, "먼저 화면 찾기 단계가 성공해야 합니다");
     }
-    let (mut x, mut y) = if block.target == "LastMatch" {
-        let (mx, my) = ctx.last_match;
-        if block.last_match_relative_offset {
-            (mx + block.x, my + block.y)
-        } else {
-            (mx, my)
-        }
-    } else {
-        (block.x, block.y)
-    };
+    let (x, y) = click_message_point(block, ctx);
     if block.action == "MoveOnly" {
         platform.click(click_command(ClickKind::Move, x, y, block), ctx);
         return BlockOutcome::plain(true, format!("커서만 이동 · ({x},{y})"));
@@ -282,19 +273,76 @@ fn execute_click<P: Platform>(
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
-    if block.target == "LastMatch" && ctx.has_screen_point {
-        x = ctx.screen_point.0;
-        y = ctx.screen_point.1;
-        if block.last_match_relative_offset {
-            x += block.x;
-            y += block.y;
-        }
-    }
-    platform.click(click_command(ClickKind::Click, x, y, block), ctx);
+    let (click_x, click_y) = click_screen_point(block, ctx, x, y);
+    platform.click(
+        click_command(ClickKind::Click, click_x, click_y, block),
+        ctx,
+    );
     if block.use_client_coordinates {
         maybe_pointer(ctx, Some((x, y)));
     }
     BlockOutcome::plain(true, format!("{action_name} · ({x},{y})"))
+}
+
+fn click_message_point(block: &ClickBlock, ctx: &RunContext) -> (i64, i64) {
+    if block.target == "LastMatch" {
+        let (mx, my) = ctx.last_match;
+        if block.last_match_relative_offset {
+            return (mx + block.x, my + block.y);
+        }
+        return (mx, my);
+    }
+    (block.x, block.y)
+}
+
+/// Screen point passed to the pointer. The message stays on the pre-clamp point.
+/// A stored match screen point is not shifted by a relative offset.
+fn click_screen_point(
+    block: &ClickBlock,
+    ctx: &RunContext,
+    message_x: i64,
+    message_y: i64,
+) -> (i64, i64) {
+    if block.target == "LastMatch" && block.use_client_coordinates && ctx.has_screen_point {
+        return clamp_screen_into_client(ctx, ctx.screen_point.0, ctx.screen_point.1)
+            .unwrap_or(ctx.screen_point);
+    }
+    if block.use_client_coordinates {
+        return client_point_to_screen(ctx, message_x, message_y).unwrap_or((message_x, message_y));
+    }
+    clamp_screen_into_client(ctx, message_x, message_y).unwrap_or((message_x, message_y))
+}
+
+fn client_point_to_screen(ctx: &RunContext, x: i64, y: i64) -> Option<(i64, i64)> {
+    let (origin_x, origin_y) = client_origin(ctx)?;
+    clamp_screen_into_client(ctx, origin_x + x, origin_y + y)
+}
+
+fn clamp_screen_into_client(ctx: &RunContext, screen_x: i64, screen_y: i64) -> Option<(i64, i64)> {
+    let metrics = ctx.window_metrics.as_ref()?;
+    let (origin_x, origin_y) = metrics.client_origin?;
+    let origin_x = i64::from(origin_x);
+    let origin_y = i64::from(origin_y);
+    let max_x = if metrics.client_width > 0 {
+        i64::from(metrics.client_width) - 1
+    } else {
+        0
+    };
+    let max_y = if metrics.client_height > 0 {
+        i64::from(metrics.client_height) - 1
+    } else {
+        0
+    };
+    let client_x = (screen_x - origin_x).clamp(0, max_x);
+    let client_y = (screen_y - origin_y).clamp(0, max_y);
+    Some((origin_x + client_x, origin_y + client_y))
+}
+
+fn client_origin(ctx: &RunContext) -> Option<(i64, i64)> {
+    ctx.window_metrics
+        .as_ref()
+        .and_then(|metrics| metrics.client_origin)
+        .map(|(x, y)| (i64::from(x), i64::from(y)))
 }
 
 fn click_command(kind: ClickKind, x: i64, y: i64, block: &ClickBlock) -> ClickCommand {
