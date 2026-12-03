@@ -1281,6 +1281,10 @@ fn poll_image_find<P: Platform>(
         }
 
         let started = platform.now_ms();
+        if !platform.image_find_capture_ready(ctx) {
+            match_work_ms += (platform.now_ms() - started).max(0);
+            return overlay_hide_failure(block.threshold, polls, match_work_ms);
+        }
         let haystack = captured_gray(block, ctx, platform);
         if ctx.stop {
             match_work_ms += (platform.now_ms() - started).max(0);
@@ -1445,6 +1449,10 @@ fn poll_color_image_find<P: Platform>(
             return stopped_find(block.threshold, polls, match_work_ms);
         }
         let started = platform.now_ms();
+        if !platform.image_find_capture_ready(ctx) {
+            match_work_ms += (platform.now_ms() - started).max(0);
+            return overlay_hide_failure(block.threshold, polls, match_work_ms);
+        }
         let haystack = captured_color(block, ctx, platform);
         if ctx.stop {
             match_work_ms += (platform.now_ms() - started).max(0);
@@ -2748,6 +2756,21 @@ fn plain_find_failure(message: impl Into<String>, threshold: f64) -> FindResult 
         screen_point: None,
         poll_attempts: -1,
         match_duration_ms: -1,
+    }
+}
+
+fn overlay_hide_failure(threshold: f64, polls: i64, match_work_ms: i64) -> FindResult {
+    FindResult {
+        matched: false,
+        message: "포인터 표시를 숨기지 못해 화면 감지를 중단했어요. 잠시 후 다시 실행해 주세요."
+            .into(),
+        detection_failed: false,
+        confidence: 0.0,
+        threshold,
+        point: None,
+        screen_point: None,
+        poll_attempts: polls,
+        match_duration_ms: match_work_ms,
     }
 }
 

@@ -295,4 +295,9 @@ pub trait Platform {
     fn template_capture_frame(&mut self, _path: &str) -> Option<(i32, i32)> {
         None
     }
+
+    /// Pointer overlays are hidden. `false` stops the image search before capture.
+    fn image_find_capture_ready(&mut self, _ctx: &mut RunContext) -> bool {
+        true
+    }
 }

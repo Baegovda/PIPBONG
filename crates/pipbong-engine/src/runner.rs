@@ -2527,6 +2527,7 @@ mod tests {
         deny_monitor_polls: i32,
         capture_frame: Option<(i32, i32)>,
         capture_set: Option<crate::capture::ImageFindCaptureSet<GrayImage>>,
+        capture_ready: bool,
     }
 
     impl Platform for Pixels {
@@ -2555,6 +2556,10 @@ mod tests {
 
         fn template_capture_frame(&mut self, _path: &str) -> Option<(i32, i32)> {
             self.capture_frame
+        }
+
+        fn image_find_capture_ready(&mut self, _ctx: &mut RunContext) -> bool {
+            self.capture_ready
         }
 
         fn image_find_sources(&mut self, block: &ImageFindBlock) -> Option<ImageFindSources> {
@@ -2610,6 +2615,7 @@ mod tests {
             deny_monitor_polls: 0,
             capture_frame: None,
             capture_set: None,
+            capture_ready: true,
         }
     }
 
@@ -3277,6 +3283,29 @@ mod tests {
         assert!(found.success, "{}", found.message);
         assert!(ctx.has_last_match);
         assert!((ctx.last_match_confidence - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_hidden_pointer_overlay_stops_the_search_before_capture() {
+        let (needle, hay) = pattern();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let mut pixels = finder(vec![needle], vec![hay]);
+        pixels.capture_ready = false;
+        let found = run(&workflow, &mut ctx, &mut pixels);
+        assert!(!found.success);
+        assert_eq!(
+            found.message,
+            "포인터 표시를 숨기지 못해 화면 감지를 중단했어요. 잠시 후 다시 실행해 주세요."
+        );
+        assert!(!ctx.detection_failed);
+        assert!(!ctx.has_last_match);
+        assert_eq!(pixels.captures, 0);
+        assert_eq!(ctx.poll_attempt, 1);
     }
 
     #[test]
