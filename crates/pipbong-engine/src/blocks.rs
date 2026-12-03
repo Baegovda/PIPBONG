@@ -1,7 +1,7 @@
 use pipbong_model::{Block, ClickBlock, ImageFindBlock, KeyPressBlock, TextBlock, WaitBlock};
-use pipbong_vision::{find_peak, meets_threshold, GrayImage, MatchHit, MatchOptions};
+use pipbong_vision::{find_all, find_peak, meets_threshold, GrayImage, MatchHit, MatchOptions};
 
-use crate::context::{ProgressKind, RunContext, RunEvent};
+use crate::context::{regions_overlap, ProgressKind, RunContext, RunEvent};
 use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
 
 pub struct BlockOutcome {
@@ -509,9 +509,11 @@ fn poll_image_find<P: Platform>(
         let mut best_found = false;
         let mut matched: Option<SelectedMatch> = None;
         if let Some(haystack) = haystack.as_ref().filter(|_| haystack_usable) {
-            matched = select_templates(haystack, &templates, block, &options, require_all);
-            if matched.is_none() {
-                if let Some(peak) = strongest_peak(haystack, &templates, &options) {
+            if let Ok(scan) =
+                scan_templates(haystack, &templates, block, &options, require_all, ctx)
+            {
+                matched = scan.selected;
+                if let Some(peak) = scan.miss.filter(|_| matched.is_none()) {
                     best_found = peak.found;
                     best_confidence = if peak.found { peak.confidence } else { 0.0 };
                     if peak.found {
@@ -523,6 +525,9 @@ fn poll_image_find<P: Platform>(
         match_work_ms += (platform.now_ms() - started).max(0);
 
         if let Some(selected) = matched {
+            for rect in &selected.rects {
+                ctx.consume_match(rect.0, rect.1, rect.2, rect.3);
+            }
             ctx.events.push(RunEvent::Progress {
                 index: ctx.active_block,
                 kind: ProgressKind::ImageFindSuccess,
@@ -567,33 +572,47 @@ struct SelectedMatch {
     message: String,
     confidence: f64,
     point: (i64, i64),
+    rects: Vec<(i32, i32, i32, i32)>,
 }
 
-fn select_templates(
+struct Scan {
+    selected: Option<SelectedMatch>,
+    miss: Option<MatchHit>,
+}
+
+struct Attempt {
+    peak: MatchHit,
+    selected: Option<(MatchHit, Vec<MatchHit>)>,
+}
+
+fn scan_templates(
     haystack: &GrayImage,
     templates: &[GrayImage],
     block: &ImageFindBlock,
     options: &MatchOptions,
     require_all: bool,
-) -> Option<SelectedMatch> {
+    ctx: &mut RunContext,
+) -> Result<Scan, pipbong_vision::VisionError> {
     let mut hits = Vec::new();
+    let mut miss = None;
     for (index, template) in templates.iter().enumerate() {
-        let peak = find_peak(haystack, template, options).ok()?;
-        if !peak.found || !meets_threshold(peak.confidence, options.threshold) {
+        let attempt = try_select(haystack, template, options, ctx)?;
+        if let Some(selected) = attempt.selected {
+            hits.push((index, selected.0, selected.1));
             if !require_all {
-                continue;
+                break;
             }
-            return None;
-        }
-        hits.push((index, peak));
-        if !require_all {
-            break;
+        } else {
+            note_miss(&mut miss, &attempt.peak);
         }
     }
-    if require_all && hits.len() != templates.len() {
-        return None;
+    if hits.is_empty() || (require_all && hits.len() != templates.len()) {
+        return Ok(Scan {
+            selected: None,
+            miss,
+        });
     }
-    let (index, peak) = hits.first()?;
+    let (index, peak, all) = &hits[0];
     let mut message = format!(
         "화면에서 찾음 · 일치도 {:.2} · ({},{}) [{}]",
         peak.confidence,
@@ -601,37 +620,116 @@ fn select_templates(
         peak.center_y,
         template_file_name(block, *index)
     );
+    message.push_str(&rank_suffix(peak, all));
     if require_all && templates.len() > 1 {
         message.push_str(&format!(" (모두 {}개", templates.len()));
-        for (_, hit) in &hits {
+        for (_, hit, _) in &hits {
             message.push_str(&format!(", {}", hit.confidence));
         }
         message.push(')');
     }
-    Some(SelectedMatch {
-        message,
-        confidence: peak.confidence,
-        point: (i64::from(peak.center_x), i64::from(peak.center_y)),
+    Ok(Scan {
+        selected: Some(SelectedMatch {
+            message,
+            confidence: peak.confidence,
+            point: (i64::from(peak.center_x), i64::from(peak.center_y)),
+            rects: hits
+                .iter()
+                .map(|(_, hit, _)| (hit.x, hit.y, hit.width, hit.height))
+                .collect(),
+        }),
+        miss,
     })
 }
 
-fn strongest_peak(
+fn try_select(
     haystack: &GrayImage,
-    templates: &[GrayImage],
+    template: &GrayImage,
     options: &MatchOptions,
-) -> Option<MatchHit> {
-    let mut best: Option<MatchHit> = None;
-    for template in templates {
-        let peak = find_peak(haystack, template, options).ok()?;
-        let replace = match &best {
-            Some(current) => peak.found && (!current.found || peak.confidence > current.confidence),
-            None => true,
-        };
-        if replace {
-            best = Some(peak);
+    ctx: &mut RunContext,
+) -> Result<Attempt, pipbong_vision::VisionError> {
+    let peak = find_peak(haystack, template, options)?;
+    if !peak.found || !meets_threshold(peak.confidence, options.threshold) {
+        return Ok(Attempt {
+            peak,
+            selected: None,
+        });
+    }
+    // Nothing has been used yet, so the strongest peak wins. The top-left
+    // list is only consulted after a later search has to avoid that peak.
+    if !ctx.has_consumed_matches() {
+        return Ok(Attempt {
+            peak,
+            selected: Some((peak, Vec::new())),
+        });
+    }
+    let all = find_all(haystack, template, options)?;
+    if all.is_empty() {
+        return Ok(Attempt {
+            peak,
+            selected: None,
+        });
+    }
+    let enforce_skip = count_distinct(&all) > 1;
+    let chosen = all.iter().copied().find(|hit| {
+        hit.found
+            && (!enforce_skip || !ctx.match_region_consumed(hit.x, hit.y, hit.width, hit.height))
+    });
+    if let Some(hit) = chosen {
+        return Ok(Attempt {
+            peak,
+            selected: Some((hit, all)),
+        });
+    }
+    ctx.log("같은 위치는 이미 사용함 — 다른 곳을 찾는 중");
+    Ok(Attempt {
+        peak,
+        selected: None,
+    })
+}
+
+fn note_miss(best: &mut Option<MatchHit>, peak: &MatchHit) {
+    if !peak.found {
+        return;
+    }
+    let replace = match best {
+        Some(current) => !current.found || peak.confidence > current.confidence,
+        None => true,
+    };
+    if replace {
+        *best = Some(*peak);
+    }
+}
+
+fn count_distinct(matches: &[MatchHit]) -> usize {
+    let mut kept = Vec::new();
+    for hit in matches.iter().filter(|hit| hit.found) {
+        let rect = (hit.x, hit.y, hit.width, hit.height);
+        if kept.iter().any(|prior| regions_overlap(rect, *prior)) {
+            continue;
+        }
+        kept.push(rect);
+    }
+    kept.len()
+}
+
+fn rank_suffix(hit: &MatchHit, all: &[MatchHit]) -> String {
+    let mut index = 0i32;
+    let mut count = 0i32;
+    for candidate in all.iter().filter(|candidate| candidate.found) {
+        count += 1;
+        if candidate.x == hit.x
+            && candidate.y == hit.y
+            && candidate.width == hit.width
+            && candidate.height == hit.height
+        {
+            index = count;
         }
     }
-    best
+    if count <= 1 {
+        return String::new();
+    }
+    format!(" [{index}/{count}]")
 }
 
 fn effective_max_misses(block: &ImageFindBlock, configured: i64, monitor: bool) -> i64 {

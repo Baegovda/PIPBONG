@@ -88,6 +88,7 @@ pub struct RunContext {
     defer_retry: HashSet<i64>,
     return_counts: HashMap<i64, i64>,
     retry_counts: HashMap<i64, i64>,
+    consumed_matches: Vec<(i32, i32, i32, i32)>,
 }
 
 impl Default for RunContext {
@@ -121,6 +122,7 @@ impl Default for RunContext {
             defer_retry: HashSet::new(),
             return_counts: HashMap::new(),
             retry_counts: HashMap::new(),
+            consumed_matches: Vec::new(),
         }
     }
 }
@@ -142,6 +144,27 @@ impl RunContext {
         if self.nesting_depth > 0 {
             self.nesting_depth -= 1;
         }
+    }
+
+    pub fn clear_consumed_matches(&mut self) {
+        self.consumed_matches.clear();
+    }
+
+    pub fn consume_match(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        self.consumed_matches.push((x, y, width, height));
+    }
+
+    pub fn has_consumed_matches(&self) -> bool {
+        !self.consumed_matches.is_empty()
+    }
+
+    pub fn match_region_consumed(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
+        self.consumed_matches
+            .iter()
+            .any(|region| regions_overlap((x, y, width, height), *region))
     }
 
     pub fn mark_detection_failure(&mut self) {
@@ -195,4 +218,27 @@ impl RunContext {
     pub fn record_click(&mut self, command: ClickCommand) {
         self.clicks.push(command);
     }
+}
+
+pub(crate) fn regions_overlap(left: (i32, i32, i32, i32), right: (i32, i32, i32, i32)) -> bool {
+    let (ax, ay, aw, ah) = left;
+    let (bx, by, bw, bh) = right;
+    if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
+        return false;
+    }
+    // OpenCV 4 `Rect::operator&` reports an empty rect unless both spans are
+    // positive. A box sitting fully to the right and below another is not an overlap.
+    intersection_span(ax, aw, bx, bw) > 0 && intersection_span(ay, ah, by, bh) > 0
+}
+
+fn intersection_span(origin: i32, length: i32, other_origin: i32, other_length: i32) -> i32 {
+    let (start, span, next, next_span) = if origin < other_origin {
+        (origin, length, other_origin, other_length)
+    } else {
+        (other_origin, other_length, origin, length)
+    };
+    if start < 0 && start.saturating_add(span) < next {
+        return 0;
+    }
+    std::cmp::min(span - (next - start), next_span)
 }

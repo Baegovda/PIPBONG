@@ -27,6 +27,7 @@ struct FailureResolution {
 }
 
 pub fn run<P: Platform>(workflow: &Workflow, ctx: &mut RunContext, platform: &mut P) -> RunResult {
+    ctx.clear_consumed_matches();
     if ctx.trigger_monitor_block >= 0 {
         return execute_single(workflow, ctx.trigger_monitor_block, ctx, platform);
     }
@@ -1072,6 +1073,104 @@ mod tests {
         assert_eq!(finished_attempts(&ctx), 3);
         assert_eq!(pixels.captures, 3);
         assert!(!ctx.detection_failed);
+    }
+
+    #[test]
+    fn consumed_regions_skip_only_a_second_distinct_copy() {
+        let (needle, hay) = two_copies();
+        let block = image_block();
+        let workflow = Workflow {
+            blocks: vec![
+                Block::ImageFind(block.clone()),
+                Block::ImageFind(block.clone()),
+                Block::ImageFind(block),
+            ],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 1;
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle], vec![hay.clone(), hay.clone(), hay]),
+        );
+        assert!(!result.success, "{}", result.message);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        let finished = finished_messages(&ctx);
+        assert_eq!(
+            finished,
+            vec![
+                "화면에서 찾음 · 일치도 1.00 · (26,6) [mark.png]".to_string(),
+                "화면에서 찾음 · 일치도 1.00 · (14,15) [mark.png] [2/2]".to_string(),
+                "화면에서 찾지 못함".to_string(),
+            ]
+        );
+        assert!(ctx.events.iter().any(|event| matches!(
+            event,
+            RunEvent::Log(line) if line == "같은 위치는 이미 사용함 — 다른 곳을 찾는 중"
+        )));
+
+        ctx.stop = false;
+        ctx.detection_failed = false;
+        ctx.events.clear();
+        let (needle, hay) = two_copies();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(image_block())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut finder(vec![needle], vec![hay]));
+        assert!(result.success, "{}", result.message);
+        assert_eq!(
+            finished_message(&ctx),
+            "화면에서 찾음 · 일치도 1.00 · (26,6) [mark.png]"
+        );
+    }
+
+    #[test]
+    fn one_copy_stays_usable_when_it_is_the_only_instance() {
+        let (needle, hay) = pattern();
+        let block = image_block();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block.clone()), Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle], vec![hay.clone(), hay]),
+        );
+        assert!(result.success, "{}", result.message);
+        let finished = finished_messages(&ctx);
+        assert_eq!(
+            finished,
+            vec![
+                "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]".to_string(),
+                "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]".to_string(),
+            ]
+        );
+        assert!(!ctx
+            .events
+            .iter()
+            .any(|event| matches!(event, RunEvent::Log(_))));
+    }
+
+    fn two_copies() -> (GrayImage, GrayImage) {
+        let (needle, _) = pattern();
+        let mut hay = GrayImage::filled(40, 30, 40).expect("hay");
+        hay.paste(&needle, 10, 12);
+        hay.paste(&needle, 22, 3);
+        (needle, hay)
+    }
+
+    fn finished_messages(ctx: &RunContext) -> Vec<String> {
+        ctx.events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::Finished { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn finished_message(ctx: &RunContext) -> String {
