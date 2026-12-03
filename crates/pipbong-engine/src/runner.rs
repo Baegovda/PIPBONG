@@ -810,6 +810,7 @@ mod tests {
         assert!(!ctx.ever_injected_key(0xAC00));
         assert!(ctx.should_suppress_interrupt(0x09));
         assert!(!ctx.should_suppress_interrupt(0xAC00));
+        assert_eq!(ctx.input_pauses, vec![35]);
 
         let mut ctx = RunContext::default();
         ctx.now_ms = 50;
@@ -835,6 +836,7 @@ mod tests {
         );
         assert!(ctx.synthetic_keys.contains(&0x0D));
         assert_eq!(ctx.synthetic_suppress_until(0x0D), Some(350));
+        assert_eq!(ctx.input_pauses, vec![30]);
     }
 
     #[test]
@@ -903,9 +905,12 @@ mod tests {
             loop_regions: Vec::new(),
         };
         let mut ctx = RunContext::default();
-        let result = run(&workflow, &mut ctx, &mut Script::default());
+        let mut script = Script::default();
+        let result = run(&workflow, &mut ctx, &mut script);
         assert!(result.success);
         assert_eq!(messages(&ctx), ["Ctrl↓+Alt↔+Shift↓+Q 탭"]);
+        assert_eq!(script.sleeps, 0);
+        assert_eq!(ctx.input_pauses, vec![35, 35]);
         assert_eq!(
             ctx.key_edges,
             vec![
@@ -956,6 +961,7 @@ mod tests {
         assert!(result.success);
         assert_eq!(messages(&ctx), ["Ctrl↓+Alt↔+Shift↓+Q 탭"]);
         assert!(ctx.key_edges.iter().all(|edge| edge.virtual_key != 0x11));
+        assert_eq!(ctx.input_pauses, vec![35, 35]);
 
         let modifiers_only = KeyPressBlock {
             virtual_key: 81,
@@ -979,6 +985,7 @@ mod tests {
                 down: true
             }]
         );
+        assert!(ctx.input_pauses.is_empty());
         let _ = result;
 
         let held_shift_tap = KeyPressBlock {
@@ -1005,6 +1012,7 @@ mod tests {
         assert!(result.success);
         assert_eq!(messages(&ctx), ["Ctrl↓+Shift 탭"]);
         assert!(ctx.key_edges.is_empty());
+        assert!(ctx.input_pauses.is_empty());
     }
 
     #[test]
@@ -1201,6 +1209,7 @@ mod tests {
         assert!(result.success);
         assert_eq!(messages(&ctx), ["Q 누름", "Q 탭"]);
         assert_eq!(script.sleeps, 0);
+        assert_eq!(ctx.input_pauses, vec![30]);
         assert_eq!(
             ctx.key_edges,
             vec![
@@ -1241,6 +1250,7 @@ mod tests {
             ]
         );
         assert!(ctx.synthetic_keys.contains(&81));
+        assert_eq!(ctx.input_pauses, vec![30]);
 
         let workflow = Workflow {
             blocks: vec![key_q()],
@@ -1267,6 +1277,7 @@ mod tests {
             ]
         );
         assert!(!ctx.synthetic_keys.contains(&81));
+        assert_eq!(ctx.input_pauses, vec![35]);
     }
 
     #[test]

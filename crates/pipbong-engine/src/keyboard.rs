@@ -2,8 +2,15 @@
 //! A known virtual key is sent as a set-1 scancode with `wVk` cleared.
 //! An extended key, or a scancode whose high byte is set, also sets the extended flag.
 //! An unknown virtual key keeps `wVk` and sends no scancode.
+//! A normal tap waits 35 ms between down and up. A same-key pulse waits 30 ms
+//! after the untracked release. Those waits are input pauses, not part of this record.
 
-/// One `INPUT_KEYBOARD` record. Timing is not included.
+/// Milliseconds a key stays down during a tap (`kKeyTapHoldDelay`).
+pub const KEY_TAP_HOLD_MS: u32 = 35;
+/// Milliseconds after the untracked release of a key this run already holds (`kKeyPulseGapDelay`).
+pub const KEY_PULSE_GAP_MS: u32 = 30;
+
+/// One `INPUT_KEYBOARD` record. Timing is a separate input pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardInput {
     /// `wVk`. Zero when a scancode is used.

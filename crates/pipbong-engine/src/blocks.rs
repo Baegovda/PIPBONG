@@ -11,6 +11,7 @@ use crate::context::{
     WindowPercent,
 };
 use crate::hold_release::{client_move_lparam, mouse_move_key_state, MOUSE_MOVE_MESSAGE};
+use crate::keyboard::{KEY_PULSE_GAP_MS, KEY_TAP_HOLD_MS};
 use crate::mouse::{places_screen_cursor, repeat_gap_ms};
 use crate::platform::{
     ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, MouseMove,
@@ -169,12 +170,11 @@ fn type_virtual_tap<P: Platform>(virtual_key: i64, ctx: &mut RunContext, platfor
     let user_main_down = platform.key_physically_down(virtual_key, ctx);
     let held = effective_modifiers(ctx, platform);
     let synthetic = ctx.synthetic_keys.clone();
-    for stroke in key_edges(&block, held, &synthetic, user_main_down) {
-        if stroke.tracked {
-            remember_tracked_edge(ctx, stroke.edge);
-        }
-        platform.send_key_edge(stroke.edge, ctx);
-    }
+    emit_key_strokes(
+        key_edges(&block, held, &synthetic, user_main_down),
+        ctx,
+        platform,
+    );
 }
 
 fn text_units(text: &str) -> Vec<TextUnit> {
@@ -236,12 +236,11 @@ fn execute_key<P: Platform>(
     let user_main_down = block.use_main_key && platform.key_physically_down(block.virtual_key, ctx);
     let held = effective_modifiers(ctx, platform);
     platform.send_key(block, ctx);
-    for stroke in key_edges(block, held, &ctx.synthetic_keys, user_main_down) {
-        if stroke.tracked {
-            remember_tracked_edge(ctx, stroke.edge);
-        }
-        platform.send_key_edge(stroke.edge, ctx);
-    }
+    emit_key_strokes(
+        key_edges(block, held, &ctx.synthetic_keys, user_main_down),
+        ctx,
+        platform,
+    );
     BlockOutcome::plain(true, key_summary(block))
 }
 
@@ -252,6 +251,7 @@ const VK_MENU: i64 = 0x12;
 struct KeyStroke {
     edge: KeyEdge,
     tracked: bool,
+    pause_after_ms: u32,
 }
 
 fn key_edges(
@@ -307,6 +307,7 @@ fn key_edges(
                             down: false,
                         },
                         tracked: false,
+                        pause_after_ms: KEY_PULSE_GAP_MS,
                     });
                     if !user_main_down {
                         edges.push(KeyStroke {
@@ -315,10 +316,14 @@ fn key_edges(
                                 down: true,
                             },
                             tracked: false,
+                            pause_after_ms: 0,
                         });
                     }
                 } else {
                     push_edge(block.virtual_key, true, &mut live, &mut edges);
+                    if let Some(down) = edges.last_mut() {
+                        down.pause_after_ms = KEY_TAP_HOLD_MS;
+                    }
                     push_edge(block.virtual_key, false, &mut live, &mut edges);
                 }
             }
@@ -377,6 +382,9 @@ fn apply_modifier(
         return;
     }
     edges.push(tracked_stroke(virtual_key, true));
+    if let Some(down) = edges.last_mut() {
+        down.pause_after_ms = KEY_TAP_HOLD_MS;
+    }
     *live = false;
     edges.push(tracked_stroke(virtual_key, false));
 }
@@ -403,6 +411,19 @@ fn tracked_stroke(virtual_key: i64, down: bool) -> KeyStroke {
     KeyStroke {
         edge: KeyEdge { virtual_key, down },
         tracked: true,
+        pause_after_ms: 0,
+    }
+}
+
+fn emit_key_strokes<P: Platform>(strokes: Vec<KeyStroke>, ctx: &mut RunContext, platform: &mut P) {
+    for stroke in strokes {
+        if stroke.tracked {
+            remember_tracked_edge(ctx, stroke.edge);
+        }
+        platform.send_key_edge(stroke.edge, ctx);
+        if stroke.pause_after_ms != 0 {
+            ctx.note_input_pause(stroke.pause_after_ms);
+        }
     }
 }
 
