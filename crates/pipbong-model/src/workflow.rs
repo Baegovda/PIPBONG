@@ -393,10 +393,44 @@ pub fn workflow_from_value(value: &Value, frame: Option<TargetFrame>) -> Result<
         .map(read_loop_regions)
         .transpose()?
         .unwrap_or_default();
+    let loop_regions = normalize_loop_regions(blocks.len() as i64, loop_regions);
     Ok(Workflow {
         blocks,
         loop_regions,
     })
+}
+
+impl Workflow {
+    pub fn loop_region_starting_at(&self, block_index: i64) -> Option<&LoopRegion> {
+        self.loop_regions
+            .iter()
+            .find(|region| region.start_index == block_index)
+    }
+}
+
+/// Same rules as `Workflow::setLoopRegions`: clamp to the block list, drop
+/// overlaps, and sort by start index. Empty workflows keep no regions.
+pub fn normalize_loop_regions(block_count: i64, regions: Vec<LoopRegion>) -> Vec<LoopRegion> {
+    if block_count <= 0 {
+        return Vec::new();
+    }
+    let last = block_count - 1;
+    let mut valid = Vec::new();
+    for mut region in regions {
+        region.start_index = region.start_index.clamp(0, last);
+        region.end_index = region.end_index.clamp(region.start_index, last);
+        if region.id.is_empty() {
+            region.id = new_id();
+        }
+        let overlaps = valid.iter().any(|existing: &LoopRegion| {
+            region.start_index <= existing.end_index && existing.start_index <= region.end_index
+        });
+        if !overlaps {
+            valid.push(region);
+        }
+    }
+    valid.sort_by_key(|region| region.start_index);
+    valid
 }
 
 fn read_blocks(blocks: &[Value], frame: Option<TargetFrame>) -> Result<Vec<Block>, String> {
@@ -1134,4 +1168,33 @@ fn normalize_color(value: &str) -> Option<String> {
 
 fn is_hex(value: &str) -> bool {
     normalize_color(value).as_deref() == Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overlapping_loop_regions_follow_set_loop_regions() {
+        let workflow = workflow_from_value(
+            &json!({
+                "blocks": [{"type": "Wait"}, {"type": "Wait"}, {"type": "Wait"}],
+                "loopRegions": [
+                    {"id": "a", "startBlock": 1, "endBlock": 2, "exitCondition": "DetectionFailed"},
+                    {"id": "b", "startBlock": 2, "endBlock": 3, "exitCondition": "DetectionFailed"},
+                    {"id": "c", "startBlock": 5, "endBlock": 9, "exitCondition": "LastMatchSuccess"}
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(workflow.loop_regions.len(), 2);
+        assert_eq!(workflow.loop_regions[0].id, "a");
+        assert_eq!(workflow.loop_regions[0].start_index, 0);
+        assert_eq!(workflow.loop_regions[0].end_index, 1);
+        assert_eq!(workflow.loop_regions[1].id, "c");
+        assert_eq!(workflow.loop_regions[1].start_index, 2);
+        assert_eq!(workflow.loop_regions[1].end_index, 2);
+    }
 }

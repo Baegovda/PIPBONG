@@ -1,0 +1,118 @@
+use pipbong_model::{ImageFindBlock, KeyPressBlock};
+
+use crate::context::RunContext;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextUnit {
+    Enter,
+    Tab,
+    Scalar(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCommand {
+    pub virtual_key: i64,
+    pub action: String,
+    pub use_main_key: bool,
+    pub ctrl: String,
+    pub alt: String,
+    pub shift: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickKind {
+    Move,
+    Click,
+    CursorClick,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickCommand {
+    pub kind: ClickKind,
+    pub x: i64,
+    pub y: i64,
+    pub button: String,
+    pub action: String,
+    pub count: i64,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindResult {
+    pub matched: bool,
+    pub message: String,
+    pub detection_failed: bool,
+    pub confidence: f64,
+    pub threshold: f64,
+    pub point: Option<(i64, i64)>,
+    pub screen_point: Option<(i64, i64)>,
+    pub poll_attempts: i64,
+    pub match_duration_ms: i64,
+}
+
+impl FindResult {
+    pub fn miss() -> Self {
+        Self {
+            matched: false,
+            message: "화면에서 찾지 못함".into(),
+            detection_failed: true,
+            confidence: 0.0,
+            threshold: 0.85,
+            point: None,
+            screen_point: None,
+            poll_attempts: 1,
+            match_duration_ms: 0,
+        }
+    }
+
+    pub fn hit(x: i64, y: i64) -> Self {
+        Self {
+            matched: true,
+            message: format!("화면에서 찾음 · 일치도 1.00 · ({x},{y})"),
+            detection_failed: false,
+            confidence: 1.0,
+            threshold: 0.85,
+            point: Some((x, y)),
+            screen_point: Some((x, y)),
+            poll_attempts: 1,
+            match_duration_ms: 0,
+        }
+    }
+}
+
+pub trait Platform {
+    fn now_ms(&mut self) -> i64 {
+        0
+    }
+
+    fn sleep_ms(&mut self, _ms: i64, _ctx: &mut RunContext) {}
+
+    fn random_inclusive(&mut self, min: i64, _max: i64) -> i64 {
+        min
+    }
+
+    fn send_text_unit(&mut self, unit: TextUnit, ctx: &mut RunContext) {
+        ctx.record_text_unit(unit);
+    }
+
+    fn send_key(&mut self, block: &KeyPressBlock, ctx: &mut RunContext) {
+        ctx.record_key(KeyCommand {
+            virtual_key: block.virtual_key,
+            action: block.action.clone(),
+            use_main_key: block.use_main_key,
+            ctrl: block.ctrl_action.clone(),
+            alt: block.alt_action.clone(),
+            shift: block.shift_action.clone(),
+        });
+    }
+
+    fn click(&mut self, command: ClickCommand, ctx: &mut RunContext) {
+        ctx.record_click(command);
+    }
+
+    fn find(&mut self, _block: &ImageFindBlock, _ctx: &mut RunContext) -> FindResult {
+        FindResult::miss()
+    }
+}

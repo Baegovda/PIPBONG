@@ -1,0 +1,885 @@
+use pipbong_model::{Block, ImageFindBlock, Workflow};
+
+use crate::blocks::{self, wait_while_paused, BlockOutcome};
+use crate::context::{RunContext, RunEvent};
+use crate::platform::Platform;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub success: bool,
+    pub message: String,
+    pub jump_to_block_index: i64,
+}
+
+impl Default for RunResult {
+    fn default() -> Self {
+        Self {
+            success: true,
+            message: "정상 완료".into(),
+            jump_to_block_index: -1,
+        }
+    }
+}
+
+struct FailureResolution {
+    handled: bool,
+    continue_at: i64,
+}
+
+pub fn run<P: Platform>(workflow: &Workflow, ctx: &mut RunContext, platform: &mut P) -> RunResult {
+    if ctx.trigger_monitor_block >= 0 {
+        return execute_single(workflow, ctx.trigger_monitor_block, ctx, platform);
+    }
+
+    let mut overall = RunResult::default();
+    let block_count = workflow.blocks.len() as i64;
+    let mut index = 0i64;
+    while index < block_count {
+        if !wait_while_paused(ctx, platform) || ctx.stop {
+            overall.success = false;
+            overall.message = "사용자가 중지함".into();
+            break;
+        }
+
+        if let Some(region) = workflow.loop_region_starting_at(index).cloned() {
+            let loop_result = run_loop_region(workflow, &region, ctx, platform);
+            if loop_result.jump_to_block_index >= 0 {
+                index = loop_result.jump_to_block_index;
+                continue;
+            }
+            if !loop_result.success {
+                overall.success = false;
+                overall.message = loop_result.message;
+                break;
+            }
+            index = region.end_index + 1;
+            continue;
+        }
+
+        let step = execute_single(workflow, index, ctx, platform);
+        if !step.success {
+            let resolution = resolve_detection_failure(workflow, index, ctx, platform, &step);
+            match apply_resolution(resolution, 0, block_count - 1, &mut overall) {
+                Apply::Continue(next) => {
+                    index = next;
+                    continue;
+                }
+                Apply::Finished => break,
+                Apply::Unhandled => {
+                    overall.success = false;
+                    overall.message = step.message;
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    overall
+}
+
+fn run_loop_region<P: Platform>(
+    workflow: &Workflow,
+    region: &pipbong_model::LoopRegion,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> RunResult {
+    if !ctx.enter_nesting() {
+        let mut result = RunResult::default();
+        result.success = false;
+        result.message = "반복 구간이 너무 깊게 중첩됨".into();
+        ctx.log(result.message.clone());
+        return result;
+    }
+
+    let mut iteration = 0i64;
+    loop {
+        if !wait_while_paused(ctx, platform) || ctx.stop {
+            ctx.leave_nesting();
+            let mut result = RunResult::default();
+            result.success = false;
+            result.message = "사용자가 중지함".into();
+            return result;
+        }
+
+        iteration += 1;
+        ctx.clear_detection_failed();
+        let saved_miss_limit = ctx.max_miss_attempts;
+        if region.exit_condition == "DetectionFailed" && region.detection_miss_limit > 0 {
+            ctx.max_miss_attempts = region.detection_miss_limit.max(0);
+        }
+        let run_result = execute_range(
+            workflow,
+            region.start_index,
+            region.end_index,
+            ctx,
+            platform,
+        );
+        ctx.max_miss_attempts = saved_miss_limit;
+
+        if run_result.jump_to_block_index >= 0 {
+            ctx.leave_nesting();
+            return run_result;
+        }
+        if ctx.stop {
+            ctx.leave_nesting();
+            let mut result = RunResult::default();
+            result.success = false;
+            result.message = "사용자가 중지함".into();
+            return result;
+        }
+        if should_exit(&region.exit_condition, ctx, run_result.success) {
+            ctx.log(format!(
+                "반복 구간 종료 · 단계 #{}~#{} · {} · {iteration}회",
+                region.start_index + 1,
+                region.end_index + 1,
+                exit_name(&region.exit_condition)
+            ));
+            ctx.leave_nesting();
+            let mut result = RunResult::default();
+            result.message = "반복 구간 완료".into();
+            return result;
+        }
+        if !run_result.success && region.exit_condition != "DetectionFailed" {
+            ctx.leave_nesting();
+            return run_result;
+        }
+        if !run_result.success
+            && region.exit_condition == "DetectionFailed"
+            && !ctx.detection_failed
+        {
+            ctx.leave_nesting();
+            return run_result;
+        }
+    }
+}
+
+fn should_exit(condition: &str, ctx: &RunContext, body_succeeded: bool) -> bool {
+    match condition {
+        "DetectionSucceeded" => body_succeeded && ctx.has_last_match,
+        "LastMatchSuccess" => ctx.has_last_match,
+        "LastMatchFailed" => !ctx.has_last_match || ctx.detection_failed,
+        _ => !body_succeeded && ctx.detection_failed,
+    }
+}
+
+fn exit_name(condition: &str) -> &str {
+    match condition {
+        "DetectionSucceeded" => "DetectionSucceeded",
+        "LastMatchSuccess" => "LastMatchSuccess",
+        "LastMatchFailed" => "LastMatchFailed",
+        _ => "DetectionFailed",
+    }
+}
+
+fn execute_range<P: Platform>(
+    workflow: &Workflow,
+    start: i64,
+    end: i64,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> RunResult {
+    let mut overall = RunResult::default();
+    let mut index = start;
+    while index <= end {
+        let step = execute_single(workflow, index, ctx, platform);
+        if !step.success {
+            let resolution = resolve_detection_failure(workflow, index, ctx, platform, &step);
+            match apply_resolution(resolution, start, end, &mut overall) {
+                Apply::Continue(next) => {
+                    index = next;
+                    continue;
+                }
+                Apply::Finished => return overall,
+                Apply::Unhandled => return step,
+            }
+        }
+        if ctx.stop {
+            overall.success = false;
+            overall.message = "사용자가 중지함".into();
+            return overall;
+        }
+        index += 1;
+    }
+    overall
+}
+
+enum Apply {
+    Continue(i64),
+    Finished,
+    Unhandled,
+}
+
+fn apply_resolution(
+    resolution: FailureResolution,
+    range_start: i64,
+    range_end: i64,
+    overall: &mut RunResult,
+) -> Apply {
+    if !resolution.handled || resolution.continue_at < 0 {
+        return Apply::Unhandled;
+    }
+    if resolution.continue_at < range_start || resolution.continue_at > range_end {
+        overall.jump_to_block_index = resolution.continue_at;
+        overall.success = true;
+        overall.message = "정상 완료".into();
+        return Apply::Finished;
+    }
+    Apply::Continue(resolution.continue_at)
+}
+
+fn resolve_detection_failure<P: Platform>(
+    workflow: &Workflow,
+    current: i64,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    failed: &RunResult,
+) -> FailureResolution {
+    let Some(image_find) = image_find_at(workflow, current) else {
+        return FailureResolution {
+            handled: false,
+            continue_at: -1,
+        };
+    };
+    if !ctx.detection_failed {
+        return FailureResolution {
+            handled: false,
+            continue_at: -1,
+        };
+    }
+    let image_find = image_find.clone();
+
+    if image_find.retry_after_next && !ctx.defer_retry_used(current) {
+        ctx.mark_defer_retry(current);
+        let retry_count = ctx.increment_retry_count(current);
+        notify_failure(ctx, current, retry_count);
+        ctx.clear_detection_failed();
+        if current + 1 < workflow.blocks.len() as i64 {
+            let next = execute_single(workflow, current + 1, ctx, platform);
+            if !next.success && !ctx.detection_failed && !ctx.stop {
+                return FailureResolution {
+                    handled: false,
+                    continue_at: -1,
+                };
+            }
+        }
+        ctx.log(format!(
+            "화면에서 찾지 못함 → 다음 동작 후 재시도 (단계 #{})",
+            current + 1
+        ));
+        return FailureResolution {
+            handled: true,
+            continue_at: current,
+        };
+    }
+
+    if image_find.return_to_previous {
+        let previous = previous_image_find(workflow, current);
+        if previous >= 0 {
+            ctx.clear_defer_retry(current);
+            let return_count = ctx.increment_return_count(current);
+            notify_failure(ctx, current, return_count);
+            ctx.events.push(RunEvent::ReturnToPrevious {
+                source: current,
+                target: previous,
+            });
+            ctx.clear_detection_failed();
+            ctx.log(format!(
+                "화면에서 찾지 못함 → 이전 검색 단계 #{}으로 이동",
+                previous + 1
+            ));
+            return FailureResolution {
+                handled: true,
+                continue_at: previous,
+            };
+        }
+    }
+
+    if image_find.retry_after_next && ctx.defer_retry_used(current) {
+        let next = next_image_find(workflow, current);
+        ctx.clear_defer_retry(current);
+        ctx.clear_detection_failed();
+        if next >= 0 {
+            let retry_count = ctx.increment_retry_count(current);
+            notify_failure(ctx, current, retry_count);
+            ctx.log(format!(
+                "화면에서 찾지 못함 → 다음 검색 단계 #{}으로 이동",
+                next + 1
+            ));
+            return FailureResolution {
+                handled: true,
+                continue_at: next,
+            };
+        }
+        let _ = failed;
+    }
+
+    FailureResolution {
+        handled: false,
+        continue_at: -1,
+    }
+}
+
+fn notify_failure(ctx: &mut RunContext, index: i64, _changed: i64) {
+    ctx.events.push(RunEvent::FailureHandling {
+        index,
+        return_count: ctx.return_count(index),
+        retry_count: ctx.retry_count(index),
+    });
+}
+
+fn execute_single<P: Platform>(
+    workflow: &Workflow,
+    index: i64,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) -> RunResult {
+    let mut overall = RunResult::default();
+    let Some(block) = workflow.blocks.get(index as usize) else {
+        overall.success = false;
+        overall.message = "잘못된 단계 번호".into();
+        return overall;
+    };
+    if !wait_while_paused(ctx, platform) || ctx.stop {
+        overall.success = false;
+        overall.message = "사용자가 중지함".into();
+        return overall;
+    }
+
+    let started = blocks::summary(block);
+    ctx.events.push(RunEvent::Started {
+        index,
+        summary: started,
+    });
+    let started_at = platform.now_ms();
+    ctx.active_block = index;
+    let outcome = blocks::execute(block, ctx, platform);
+    ctx.active_block = -1;
+    let duration = (platform.now_ms() - started_at).max(0);
+    emit_match(ctx, index, block, &outcome);
+    ctx.events.push(RunEvent::Finished {
+        index,
+        success: outcome.success,
+        message: outcome.message.clone(),
+        duration_ms: duration,
+        match_duration_ms: outcome.match_duration_ms,
+        poll_attempts: outcome.poll_attempts,
+    });
+    if outcome.success && matches!(block, Block::ImageFind(_)) {
+        ctx.clear_defer_retry(index);
+    }
+    overall.success = outcome.success;
+    overall.message = outcome.message;
+    overall
+}
+
+fn emit_match(ctx: &mut RunContext, index: i64, block: &Block, outcome: &BlockOutcome) {
+    if !matches!(block, Block::ImageFind(_)) {
+        return;
+    }
+    if outcome.success && ctx.has_last_match {
+        ctx.events.push(RunEvent::Match {
+            index,
+            threshold: ctx.last_match_threshold,
+            confidence: ctx.last_match_confidence,
+            matched: true,
+            point: Some(ctx.last_match),
+        });
+    } else if !outcome.success && ctx.has_attempt {
+        ctx.events.push(RunEvent::Match {
+            index,
+            threshold: ctx.attempt_threshold,
+            confidence: ctx.attempt_confidence,
+            matched: false,
+            point: if ctx.has_attempt_point {
+                Some(ctx.attempt_point)
+            } else {
+                None
+            },
+        });
+    }
+}
+
+fn image_find_at(workflow: &Workflow, index: i64) -> Option<&ImageFindBlock> {
+    match workflow.blocks.get(index as usize)? {
+        Block::ImageFind(block) => Some(block),
+        _ => None,
+    }
+}
+
+fn previous_image_find(workflow: &Workflow, current: i64) -> i64 {
+    let mut index = current - 1;
+    while index >= 0 {
+        if matches!(
+            workflow.blocks.get(index as usize),
+            Some(Block::ImageFind(_))
+        ) {
+            return index;
+        }
+        index -= 1;
+    }
+    let last = last_image_find(workflow);
+    if last >= 0 && last != current {
+        last
+    } else {
+        -1
+    }
+}
+
+fn next_image_find(workflow: &Workflow, current: i64) -> i64 {
+    let mut index = current + 1;
+    while (index as usize) < workflow.blocks.len() {
+        if matches!(
+            workflow.blocks.get(index as usize),
+            Some(Block::ImageFind(_))
+        ) {
+            return index;
+        }
+        index += 1;
+    }
+    let first = first_image_find(workflow);
+    if first >= 0 && first != current {
+        first
+    } else {
+        -1
+    }
+}
+
+fn first_image_find(workflow: &Workflow) -> i64 {
+    workflow
+        .blocks
+        .iter()
+        .position(|block| matches!(block, Block::ImageFind(_)))
+        .map(|index| index as i64)
+        .unwrap_or(-1)
+}
+
+fn last_image_find(workflow: &Workflow) -> i64 {
+    workflow
+        .blocks
+        .iter()
+        .rposition(|block| matches!(block, Block::ImageFind(_)))
+        .map(|index| index as i64)
+        .unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{ClickKind, FindResult, TextUnit};
+    use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
+    use std::collections::VecDeque;
+
+    struct Script {
+        now: i64,
+        sleeps: i32,
+        stop_after_sleeps: Option<i32>,
+        random_returns_max: bool,
+        finds: VecDeque<FindResult>,
+        miss_limits: Vec<i64>,
+    }
+
+    impl Default for Script {
+        fn default() -> Self {
+            Self {
+                now: 0,
+                sleeps: 0,
+                stop_after_sleeps: None,
+                random_returns_max: false,
+                finds: VecDeque::new(),
+                miss_limits: Vec::new(),
+            }
+        }
+    }
+
+    impl Platform for Script {
+        fn now_ms(&mut self) -> i64 {
+            self.now
+        }
+
+        fn sleep_ms(&mut self, ms: i64, ctx: &mut RunContext) {
+            self.sleeps += 1;
+            self.now += ms;
+            if self.stop_after_sleeps == Some(self.sleeps) {
+                ctx.stop = true;
+            }
+        }
+
+        fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
+            if self.random_returns_max {
+                max
+            } else {
+                min
+            }
+        }
+
+        fn find(&mut self, _block: &ImageFindBlock, ctx: &mut RunContext) -> FindResult {
+            self.miss_limits.push(ctx.max_miss_attempts);
+            self.finds.pop_front().unwrap_or_else(FindResult::miss)
+        }
+    }
+
+    fn wait(ms: i64) -> Block {
+        Block::Wait(WaitBlock {
+            ms,
+            min_ms: 0,
+            max_ms: 0,
+            random_range: false,
+        })
+    }
+
+    fn text(value: &str) -> Block {
+        Block::Text(TextBlock { text: value.into() })
+    }
+
+    fn key_q() -> Block {
+        Block::KeyPress(KeyPressBlock {
+            virtual_key: 81,
+            action: "Tap".into(),
+            use_main_key: true,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        })
+    }
+
+    fn click_last_match(offset: bool, x: i64, y: i64) -> Block {
+        Block::Click(ClickBlock {
+            target: "LastMatch".into(),
+            x,
+            y,
+            last_match_relative_offset: offset,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 1,
+            use_client_coordinates: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        })
+    }
+
+    fn image(retry: bool, back: bool) -> Block {
+        let mut block = ImageFindBlock::default();
+        block.templates.push("mark.png".into());
+        block.retry_after_next = retry;
+        block.return_to_previous = back;
+        Block::ImageFind(block)
+    }
+
+    fn region(start: i64, end: i64, exit: &str, miss_limit: i64) -> LoopRegion {
+        LoopRegion {
+            id: "region".into(),
+            start_index: start,
+            end_index: end,
+            exit_condition: exit.into(),
+            detection_miss_limit: miss_limit,
+        }
+    }
+
+    fn messages(ctx: &RunContext) -> Vec<String> {
+        ctx.events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::Finished { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn logs(ctx: &RunContext) -> Vec<String> {
+        ctx.events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::Log(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wait_then_text_keeps_order_and_duration() {
+        let workflow = Workflow {
+            blocks: vec![wait(100), text("안녕")],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script::default();
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["100ms 대기", "텍스트 입력 · 안녕"]);
+        assert_eq!(script.sleeps, 2);
+        assert!(matches!(
+            ctx.events[1],
+            RunEvent::Finished {
+                duration_ms: 100,
+                match_duration_ms: -1,
+                poll_attempts: -1,
+                ..
+            }
+        ));
+        assert_eq!(ctx.text_units.len(), 2);
+    }
+
+    #[test]
+    fn stop_before_the_second_block_and_mid_wait() {
+        let workflow = Workflow {
+            blocks: vec![wait(0), text("다음")],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.stop = true;
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(!result.success);
+        assert_eq!(result.message, "사용자가 중지함");
+        assert!(messages(&ctx).is_empty());
+
+        let workflow = Workflow {
+            blocks: vec![wait(100)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            stop_after_sleeps: Some(1),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(!result.success);
+        assert_eq!(result.message, "대기 중 중지됨");
+        assert_eq!(script.sleeps, 1);
+    }
+
+    #[test]
+    fn random_wait_text_newlines_and_key_summary() {
+        let workflow = Workflow {
+            blocks: vec![
+                Block::Wait(WaitBlock {
+                    ms: 0,
+                    min_ms: 10,
+                    max_ms: 20,
+                    random_range: true,
+                }),
+                text("A\r\nB"),
+                key_q(),
+            ],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            random_returns_max: true,
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["20ms 대기", "텍스트 입력 · A B", "Q 탭"]);
+        assert_eq!(
+            ctx.text_units,
+            vec![
+                TextUnit::Scalar(b'A' as u16),
+                TextUnit::Enter,
+                TextUnit::Scalar(b'B' as u16)
+            ]
+        );
+        assert_eq!(ctx.keys[0].virtual_key, 81);
+        assert_eq!(ctx.keys[0].action, "Tap");
+    }
+
+    #[test]
+    fn last_match_click_needs_a_match_and_keeps_an_older_match() {
+        let workflow = Workflow {
+            blocks: vec![click_last_match(true, 1, 2)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert_eq!(result.message, "먼저 화면 찾기 단계가 성공해야 합니다");
+        assert!(ctx.clicks.is_empty());
+
+        ctx.has_last_match = true;
+        ctx.last_match = (5, 6);
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(result.message, "정상 완료");
+        assert_eq!(
+            messages(&ctx).last().map(String::as_str),
+            Some("클릭 · (6,8)")
+        );
+        assert_eq!(ctx.clicks[0].kind, ClickKind::Click);
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (6, 8));
+
+        let workflow = Workflow {
+            blocks: vec![image(false, false)],
+            loop_regions: Vec::new(),
+        };
+        ctx.clicks.clear();
+        let mut script = Script {
+            finds: VecDeque::from([FindResult::miss()]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(ctx.has_last_match);
+        assert_eq!(ctx.last_match, (5, 6));
+    }
+
+    #[test]
+    fn detection_failure_exits_a_region_and_a_click_does_not() {
+        let workflow = Workflow {
+            blocks: vec![image(false, false)],
+            loop_regions: vec![region(0, 0, "DetectionFailed", 3)],
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            finds: VecDeque::from([FindResult::miss()]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(result.message, "정상 완료");
+        assert_eq!(script.miss_limits, vec![3]);
+        assert_eq!(
+            logs(&ctx),
+            ["반복 구간 종료 · 단계 #1~#1 · DetectionFailed · 1회"]
+        );
+
+        let workflow = Workflow {
+            blocks: vec![click_last_match(false, 0, 0)],
+            loop_regions: vec![region(0, 0, "DetectionFailed", 1)],
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(!result.success);
+        assert_eq!(result.message, "먼저 화면 찾기 단계가 성공해야 합니다");
+    }
+
+    #[test]
+    fn retry_runs_the_next_block_then_retries_unless_that_block_fails() {
+        let workflow = Workflow {
+            blocks: vec![image(true, false), wait(0)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            finds: VecDeque::from([FindResult::miss(), FindResult::hit(3, 4)]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx)[0], "화면에서 찾지 못함");
+        assert_eq!(messages(&ctx)[1], "0ms 대기");
+        assert!(messages(&ctx)[2].starts_with("화면에서 찾음"));
+        assert_eq!(
+            logs(&ctx),
+            ["화면에서 찾지 못함 → 다음 동작 후 재시도 (단계 #1)"]
+        );
+
+        let workflow = Workflow {
+            blocks: vec![image(true, false), click_last_match(false, 0, 0)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            finds: VecDeque::from([FindResult::miss()]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(ctx.clicks.is_empty());
+    }
+
+    #[test]
+    fn second_failure_returns_to_the_previous_image_find() {
+        let workflow = Workflow {
+            blocks: vec![image(false, false), image(true, true)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            finds: VecDeque::from([
+                FindResult::hit(1, 1),
+                FindResult::miss(),
+                FindResult::miss(),
+                FindResult::hit(2, 2),
+                FindResult::hit(3, 3),
+            ]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success, "{}", result.message);
+        assert!(logs(&ctx).contains(&"화면에서 찾지 못함 → 다음 동작 후 재시도 (단계 #2)".into()));
+        assert!(logs(&ctx).contains(&"화면에서 찾지 못함 → 이전 검색 단계 #1으로 이동".into()));
+        assert!(ctx.events.iter().any(|event| matches!(
+            event,
+            RunEvent::ReturnToPrevious {
+                source: 1,
+                target: 0
+            }
+        )));
+    }
+
+    #[test]
+    fn jump_outside_a_region_then_a_later_match_exits() {
+        let workflow = Workflow {
+            blocks: vec![image(false, false), image(false, true)],
+            loop_regions: vec![region(1, 1, "LastMatchSuccess", 1)],
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            finds: VecDeque::from([
+                FindResult::hit(1, 1),
+                FindResult::miss(),
+                FindResult::hit(2, 2),
+                FindResult::hit(3, 3),
+            ]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.message, "정상 완료");
+        assert!(logs(&ctx)
+            .iter()
+            .any(|line| line.contains("LastMatchSuccess")));
+    }
+
+    #[test]
+    fn trigger_monitor_empty_workflow_and_nesting_guard() {
+        let workflow = Workflow {
+            blocks: vec![wait(0), text("만")],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.trigger_monitor_block = 1;
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["텍스트 입력 · 만"]);
+
+        let workflow = Workflow {
+            blocks: vec![wait(0)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.trigger_monitor_block = 4;
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert_eq!(result.message, "잘못된 단계 번호");
+
+        let workflow = Workflow::default();
+        let result = run(
+            &workflow,
+            &mut RunContext::default(),
+            &mut Script::default(),
+        );
+        assert_eq!(result.message, "정상 완료");
+
+        let workflow = Workflow {
+            blocks: vec![wait(0)],
+            loop_regions: vec![region(0, 0, "LastMatchFailed", 1)],
+        };
+        let mut ctx = RunContext::default();
+        ctx.nesting_depth = 8;
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert_eq!(result.message, "반복 구간이 너무 깊게 중첩됨");
+        assert_eq!(ctx.nesting_depth, 8);
+        assert!(messages(&ctx).is_empty());
+    }
+}

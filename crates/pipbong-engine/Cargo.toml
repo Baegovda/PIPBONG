@@ -1,0 +1,7 @@
+[package]
+name = "pipbong-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pipbong-model = { path = "../pipbong-model" }
