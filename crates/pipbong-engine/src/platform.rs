@@ -20,6 +20,21 @@ pub struct KeyCommand {
     pub shift: String,
 }
 
+/// One keyboard edge. Modifier virtual keys are the generic Ctrl, Alt, and Shift codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEdge {
+    pub virtual_key: i64,
+    pub down: bool,
+}
+
+/// Physical Ctrl, Alt, and Shift state before a key block runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModifierDown {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickKind {
     Move,
@@ -116,6 +131,14 @@ pub trait Platform {
             alt: block.alt_action.clone(),
             shift: block.shift_action.clone(),
         });
+    }
+
+    fn modifiers_physically_down(&mut self, _ctx: &mut RunContext) -> ModifierDown {
+        ModifierDown::default()
+    }
+
+    fn send_key_edge(&mut self, edge: KeyEdge, ctx: &mut RunContext) {
+        ctx.record_key_edge(edge);
     }
 
     fn click(&mut self, command: ClickCommand, ctx: &mut RunContext) {

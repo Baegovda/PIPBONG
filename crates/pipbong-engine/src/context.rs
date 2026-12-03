@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::platform::{ClickCommand, KeyCommand, TextUnit};
+use crate::platform::{ClickCommand, KeyCommand, KeyEdge, TextUnit};
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
 
@@ -100,6 +100,7 @@ pub struct RunContext {
     pub has_target_window: bool,
     pub events: Vec<RunEvent>,
     pub keys: Vec<KeyCommand>,
+    pub key_edges: Vec<KeyEdge>,
     pub clicks: Vec<ClickCommand>,
     pub text_units: Vec<TextUnit>,
     defer_retry: HashSet<i64>,
@@ -186,6 +187,7 @@ impl Default for RunContext {
             has_target_window: false,
             events: Vec::new(),
             keys: Vec::new(),
+            key_edges: Vec::new(),
             clicks: Vec::new(),
             text_units: Vec::new(),
             defer_retry: HashSet::new(),
@@ -319,6 +321,10 @@ impl RunContext {
 
     pub fn record_key(&mut self, command: KeyCommand) {
         self.keys.push(command);
+    }
+
+    pub fn record_key_edge(&mut self, edge: KeyEdge) {
+        self.key_edges.push(edge);
     }
 
     pub fn record_click(&mut self, command: ClickCommand) {

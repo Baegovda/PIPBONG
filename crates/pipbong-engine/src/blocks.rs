@@ -8,7 +8,10 @@ use crate::context::{
     regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame, WindowMetrics,
     WindowPercent,
 };
-use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
+use crate::platform::{
+    ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, Platform,
+    TextUnit,
+};
 
 pub struct BlockOutcome {
     pub success: bool,
@@ -171,8 +174,11 @@ fn key_summary(block: &KeyPressBlock) -> String {
     if block.use_main_key {
         parts.push(key_display_name(block.virtual_key));
     }
-    if parts.is_empty() {
-        return "수정키".into();
+    if !block.use_main_key {
+        if parts.is_empty() {
+            return "수정키".into();
+        }
+        return parts.join("+");
     }
     format!("{} {}", parts.join("+"), key_action_name(&block.action))
 }
@@ -189,8 +195,179 @@ fn execute_key<P: Platform>(
     {
         return BlockOutcome::plain(false, "수정키 동작이 없습니다");
     }
+    let held = platform.modifiers_physically_down(ctx);
     platform.send_key(block, ctx);
+    for edge in key_edges(block, held) {
+        platform.send_key_edge(edge, ctx);
+    }
     BlockOutcome::plain(true, key_summary(block))
+}
+
+const VK_SHIFT: i64 = 0x10;
+const VK_CONTROL: i64 = 0x11;
+const VK_MENU: i64 = 0x12;
+
+fn key_edges(block: &KeyPressBlock, held: ModifierDown) -> Vec<KeyEdge> {
+    let main = main_action(&block.action);
+    if block.use_main_key && main == "Tap" && modifier_family_down(block.virtual_key, held) {
+        return Vec::new();
+    }
+    let mut live = held;
+    let mut edges = Vec::new();
+    let mut applied_ctrl = false;
+    let mut applied_alt = false;
+    let mut applied_shift = false;
+    apply_modifier(
+        modifier_action(&block.ctrl_action),
+        held.ctrl,
+        VK_CONTROL,
+        &mut live.ctrl,
+        &mut applied_ctrl,
+        &mut edges,
+    );
+    apply_modifier(
+        modifier_action(&block.alt_action),
+        held.alt,
+        VK_MENU,
+        &mut live.alt,
+        &mut applied_alt,
+        &mut edges,
+    );
+    apply_modifier(
+        modifier_action(&block.shift_action),
+        held.shift,
+        VK_SHIFT,
+        &mut live.shift,
+        &mut applied_shift,
+        &mut edges,
+    );
+    if block.use_main_key {
+        match main {
+            "Down" => push_edge(block.virtual_key, true, &mut live, &mut edges),
+            "Up" => push_edge(block.virtual_key, false, &mut live, &mut edges),
+            _ => {
+                push_edge(block.virtual_key, true, &mut live, &mut edges);
+                push_edge(block.virtual_key, false, &mut live, &mut edges);
+            }
+        }
+    }
+    release_modifier_up(
+        modifier_action(&block.ctrl_action),
+        held.ctrl,
+        VK_CONTROL,
+        &mut live.ctrl,
+        &mut edges,
+    );
+    release_modifier_up(
+        modifier_action(&block.alt_action),
+        held.alt,
+        VK_MENU,
+        &mut live.alt,
+        &mut edges,
+    );
+    release_modifier_up(
+        modifier_action(&block.shift_action),
+        held.shift,
+        VK_SHIFT,
+        &mut live.shift,
+        &mut edges,
+    );
+    if block.use_main_key && main == "Tap" {
+        if applied_shift {
+            push_edge(VK_SHIFT, false, &mut live, &mut edges);
+        }
+        if applied_alt {
+            push_edge(VK_MENU, false, &mut live, &mut edges);
+        }
+        if applied_ctrl {
+            push_edge(VK_CONTROL, false, &mut live, &mut edges);
+        }
+    }
+    edges
+}
+
+fn apply_modifier(
+    action: &str,
+    before: bool,
+    virtual_key: i64,
+    live: &mut bool,
+    applied: &mut bool,
+    edges: &mut Vec<KeyEdge>,
+) {
+    if action == "None" || action == "Up" || before {
+        return;
+    }
+    if action == "Down" {
+        *live = true;
+        edges.push(KeyEdge {
+            virtual_key,
+            down: true,
+        });
+        *applied = true;
+        return;
+    }
+    edges.push(KeyEdge {
+        virtual_key,
+        down: true,
+    });
+    *live = false;
+    edges.push(KeyEdge {
+        virtual_key,
+        down: false,
+    });
+}
+
+fn release_modifier_up(
+    action: &str,
+    before: bool,
+    virtual_key: i64,
+    live: &mut bool,
+    edges: &mut Vec<KeyEdge>,
+) {
+    if action == "Up" && !before && *live {
+        *live = false;
+        edges.push(KeyEdge {
+            virtual_key,
+            down: false,
+        });
+    }
+}
+
+fn push_edge(virtual_key: i64, down: bool, live: &mut ModifierDown, edges: &mut Vec<KeyEdge>) {
+    set_modifier_family(virtual_key, down, live);
+    edges.push(KeyEdge { virtual_key, down });
+}
+
+fn main_action(action: &str) -> &str {
+    match action {
+        "Down" | "Up" => action,
+        _ => "Tap",
+    }
+}
+
+fn modifier_action(action: &str) -> &str {
+    match action {
+        "Tap" | "Down" | "Up" => action,
+        _ => "None",
+    }
+}
+
+fn modifier_family_down(virtual_key: i64, held: ModifierDown) -> bool {
+    match virtual_key {
+        VK_SHIFT | 0xA0 | 0xA1 => held.shift,
+        VK_CONTROL | 0xA2 | 0xA3 => held.ctrl,
+        VK_MENU | 0xA4 | 0xA5 => held.alt,
+        _ => false,
+    }
+}
+
+fn set_modifier_family(virtual_key: i64, down: bool, held: &mut ModifierDown) {
+    match virtual_key {
+        VK_SHIFT | 0xA0 | 0xA1 => held.shift = down,
+        VK_CONTROL | 0xA2 | 0xA3 => held.ctrl = down,
+        VK_MENU | 0xA4 | 0xA5 => held.alt = down,
+        _ => {}
+    }
 }
 
 fn push_modifier(parts: &mut Vec<String>, name: &str, action: &str) {
@@ -223,6 +400,9 @@ fn key_display_name(virtual_key: i64) -> String {
         0x20 => "Space".into(),
         0x09 => "Tab".into(),
         0x0D => "Enter".into(),
+        0x10 | 0xA0 | 0xA1 => "Shift".into(),
+        0x11 | 0xA2 | 0xA3 => "Ctrl".into(),
+        0x12 | 0xA4 | 0xA5 => "Alt".into(),
         0x1B => "Esc".into(),
         0x25 => "Left".into(),
         0x26 => "Up".into(),

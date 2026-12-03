@@ -469,7 +469,9 @@ fn last_image_find(workflow: &Workflow) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{ClickKind, FindResult, ImageFindSources, TextUnit};
+    use crate::platform::{
+        ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit,
+    };
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
     use pipbong_vision::{BgrImage, GrayImage};
@@ -480,6 +482,7 @@ mod tests {
         sleeps: i32,
         stop_after_sleeps: Option<i32>,
         random_returns_max: bool,
+        held: ModifierDown,
         finds: VecDeque<FindResult>,
         miss_limits: Vec<i64>,
     }
@@ -491,6 +494,7 @@ mod tests {
                 sleeps: 0,
                 stop_after_sleeps: None,
                 random_returns_max: false,
+                held: ModifierDown::default(),
                 finds: VecDeque::new(),
                 miss_limits: Vec::new(),
             }
@@ -508,6 +512,10 @@ mod tests {
             if self.stop_after_sleeps == Some(self.sleeps) {
                 ctx.stop = true;
             }
+        }
+
+        fn modifiers_physically_down(&mut self, _ctx: &mut RunContext) -> ModifierDown {
+            self.held
         }
 
         fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
@@ -687,6 +695,138 @@ mod tests {
         );
         assert_eq!(ctx.keys[0].virtual_key, 81);
         assert_eq!(ctx.keys[0].action, "Tap");
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn key_edges_press_modifiers_before_the_main_key_and_release_in_reverse() {
+        let block = KeyPressBlock {
+            virtual_key: 81,
+            action: "Tap".into(),
+            use_main_key: true,
+            ctrl_action: "Down".into(),
+            alt_action: "Tap".into(),
+            shift_action: "Down".into(),
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::KeyPress(block.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["Ctrl↓+Alt↔+Shift↓+Q 탭"]);
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x12,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x12,
+                    down: false
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 81,
+                    down: false
+                },
+                KeyEdge {
+                    virtual_key: 0x10,
+                    down: false
+                },
+                KeyEdge {
+                    virtual_key: 0x11,
+                    down: false
+                },
+            ]
+        );
+
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            held: ModifierDown {
+                ctrl: true,
+                ..ModifierDown::default()
+            },
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["Ctrl↓+Alt↔+Shift↓+Q 탭"]);
+        assert!(ctx.key_edges.iter().all(|edge| edge.virtual_key != 0x11));
+
+        let modifiers_only = KeyPressBlock {
+            virtual_key: 81,
+            action: "Tap".into(),
+            use_main_key: false,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "Down".into(),
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::KeyPress(modifiers_only)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert_eq!(messages(&ctx), ["Shift↓"]);
+        assert_eq!(
+            ctx.key_edges,
+            vec![KeyEdge {
+                virtual_key: 0x10,
+                down: true
+            }]
+        );
+        let _ = result;
+
+        let held_shift_tap = KeyPressBlock {
+            virtual_key: 0x10,
+            action: "Tap".into(),
+            use_main_key: true,
+            ctrl_action: "Down".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::KeyPress(held_shift_tap)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script {
+            held: ModifierDown {
+                shift: true,
+                ..ModifierDown::default()
+            },
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(messages(&ctx), ["Ctrl↓+Shift 탭"]);
+        assert!(ctx.key_edges.is_empty());
     }
 
     #[test]
