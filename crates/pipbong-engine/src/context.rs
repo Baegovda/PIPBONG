@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::keyboard::{keyboard_input, KeyboardInput};
+use crate::mouse::{mouse_send_groups, MouseInput};
 use crate::platform::{
     ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, MouseMove, TextUnit, UnicodeStroke,
 };
@@ -153,6 +154,11 @@ pub struct RunContext {
     pub key_edges: Vec<KeyEdge>,
     /// Scancode form of each sent edge, including an untracked session release.
     pub keyboard_inputs: Vec<KeyboardInput>,
+    /// Button and wheel packets. A shared `batch` is one `SendInput` call.
+    pub mouse_inputs: Vec<MouseInput>,
+    /// Screen points placed with `SetCursorPos` before a click. One entry per click.
+    pub cursor_points: Vec<(i64, i64)>,
+    next_mouse_batch: u32,
     /// Modifiers this run pressed and has not released. User-held keys stay on the platform snapshot.
     pub pipbong_ctrl: bool,
     pub pipbong_alt: bool,
@@ -267,6 +273,9 @@ impl Default for RunContext {
             keys: Vec::new(),
             key_edges: Vec::new(),
             keyboard_inputs: Vec::new(),
+            mouse_inputs: Vec::new(),
+            cursor_points: Vec::new(),
+            next_mouse_batch: 1,
             pipbong_ctrl: false,
             pipbong_alt: false,
             pipbong_shift: false,
@@ -451,7 +460,7 @@ impl RunContext {
         let mut held: Vec<String> = self.synthetic_buttons.drain().collect();
         held.sort();
         for button in held {
-            self.clicks.push(ClickCommand {
+            self.record_click(ClickCommand {
                 kind: ClickKind::CursorClick,
                 x: 0,
                 y: 0,
@@ -606,7 +615,21 @@ impl RunContext {
         self.key_edges.push(edge);
     }
 
+    pub fn note_screen_cursor(&mut self, x: i64, y: i64) {
+        self.cursor_points.push((x, y));
+    }
+
     pub fn record_click(&mut self, command: ClickCommand) {
+        if command.kind == ClickKind::Move {
+            self.cursor_points.push((command.x, command.y));
+        }
+        for group in mouse_send_groups(command.kind, &command.button, &command.action) {
+            let batch = self.next_mouse_batch;
+            self.next_mouse_batch = self.next_mouse_batch.saturating_add(1);
+            for (flags, data) in group {
+                self.mouse_inputs.push(MouseInput { flags, data, batch });
+            }
+        }
         self.clicks.push(command);
     }
 }

@@ -471,6 +471,10 @@ mod tests {
     use super::*;
     use crate::context::SYNTHETIC_SUPPRESS_MS;
     use crate::keyboard::KeyboardInput;
+    use crate::mouse::{
+        MouseInput, MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, MOUSE_WHEEL, MOUSE_X_DOWN, MOUSE_X_UP,
+        WHEEL_DELTA, XBUTTON1,
+    };
     use crate::platform::{
         ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
     };
@@ -1336,6 +1340,182 @@ mod tests {
         assert_eq!(ctx.clicks.len(), 2);
         assert!(ctx.clicks.iter().all(|click| click.button == "WheelUp"));
         assert!(ctx.key_edges.is_empty());
+    }
+
+    #[test]
+    fn screen_clicks_place_the_cursor_once_and_send_button_flags() {
+        let mut tap = ClickBlock {
+            target: "Fixed".into(),
+            x: 10,
+            y: 20,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 2,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let mut script = Script::default();
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(script.sleeps, 0);
+        assert_eq!(ctx.cursor_points, vec![(10, 20)]);
+        assert_eq!(
+            ctx.mouse_inputs,
+            vec![
+                MouseInput {
+                    flags: MOUSE_LEFT_DOWN,
+                    data: 0,
+                    batch: 1
+                },
+                MouseInput {
+                    flags: MOUSE_LEFT_UP,
+                    data: 0,
+                    batch: 2
+                },
+                MouseInput {
+                    flags: MOUSE_LEFT_DOWN,
+                    data: 0,
+                    batch: 3
+                },
+                MouseInput {
+                    flags: MOUSE_LEFT_UP,
+                    data: 0,
+                    batch: 4
+                },
+            ]
+        );
+
+        tap.target = "CurrentPosition".into();
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.cursor_points.is_empty());
+        assert_eq!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
+        assert_ne!(ctx.mouse_inputs[1].batch, ctx.mouse_inputs[2].batch);
+        assert_eq!(ctx.mouse_inputs[0].flags, MOUSE_LEFT_DOWN);
+        assert_eq!(ctx.mouse_inputs[1].flags, MOUSE_LEFT_UP);
+
+        tap.target = "Fixed".into();
+        tap.action = "Up".into();
+        tap.count = 3;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.cursor_points.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 1);
+        assert_eq!(ctx.mouse_inputs[0].flags, MOUSE_LEFT_UP);
+
+        tap.button = "Back".into();
+        tap.action = "Tap".into();
+        tap.count = 1;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(ctx.cursor_points, vec![(10, 20)]);
+        assert_eq!(ctx.mouse_inputs[0].flags, MOUSE_X_DOWN);
+        assert_eq!(ctx.mouse_inputs[0].data, XBUTTON1);
+        assert_eq!(ctx.mouse_inputs[1].flags, MOUSE_X_UP);
+        assert_ne!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
+
+        tap.button = "WheelDown".into();
+        tap.target = "CurrentPosition".into();
+        tap.count = 2;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.cursor_points.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 2);
+        assert!(ctx
+            .mouse_inputs
+            .iter()
+            .all(|input| input.flags == MOUSE_WHEEL && input.data == -WHEEL_DELTA));
+
+        tap.button = "WheelUp".into();
+        tap.target = "Fixed".into();
+        tap.action = "Up".into();
+        tap.count = 1;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(ctx.cursor_points, vec![(10, 20)]);
+        assert_eq!(ctx.mouse_inputs[0].data, WHEEL_DELTA);
+
+        tap.button = "Left".into();
+        tap.action = "MoveOnly".into();
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(ctx.cursor_points, vec![(10, 20)]);
+        assert!(ctx.mouse_inputs.is_empty());
+
+        tap.target = "CurrentPosition".into();
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(ctx.cursor_points, vec![(10, 20)]);
+        assert!(ctx.mouse_inputs.is_empty());
+
+        let hold = ClickBlock {
+            target: "Fixed".into(),
+            x: 3,
+            y: 4,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Down".into(),
+            count: 2,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(hold)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        ctx.release_tracked_input();
+        assert_eq!(ctx.cursor_points, vec![(3, 4)]);
+        assert_eq!(ctx.mouse_inputs.last().unwrap().flags, MOUSE_LEFT_UP);
+        assert_eq!(ctx.mouse_inputs.last().unwrap().data, 0);
     }
 
     #[test]

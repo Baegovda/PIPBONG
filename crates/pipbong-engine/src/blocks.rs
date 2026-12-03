@@ -11,6 +11,7 @@ use crate::context::{
     WindowPercent,
 };
 use crate::hold_release::{client_move_lparam, mouse_move_key_state, MOUSE_MOVE_MESSAGE};
+use crate::mouse::places_screen_cursor;
 use crate::platform::{
     ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, MouseMove,
     Platform, TextUnit, UnicodeStroke,
@@ -527,6 +528,9 @@ fn execute_click<P: Platform>(
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
     }
     let (click_x, click_y) = click_screen_point(block, ctx, x, y);
+    if places_screen_cursor(&block.button, &block.action) {
+        ctx.note_screen_cursor(click_x, click_y);
+    }
     emit_repeated_clicks(block, ClickKind::Click, click_x, click_y, ctx, platform);
     release_click_modifiers(block, applied, ctx, platform);
     if block.use_client_coordinates {
