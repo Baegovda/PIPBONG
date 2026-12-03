@@ -58,6 +58,16 @@ pub struct MouseMove {
     pub position: u32,
 }
 
+/// One client button message posted into a target window.
+/// A current-position tap of the left, right, or middle button is a down then an up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientButton {
+    pub hwnd: u64,
+    pub message: u32,
+    pub keys: u32,
+    pub position: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClickCommand {
     pub kind: ClickKind,
@@ -168,6 +178,12 @@ pub trait Platform {
 
     fn click(&mut self, command: ClickCommand, ctx: &mut RunContext) {
         ctx.record_click(command);
+    }
+
+    /// Cursor position in the target client, already converted from the screen.
+    /// `None` means the lookup failed and the remaining taps stop.
+    fn cursor_client_point(&mut self, _hwnd: u64, _ctx: &mut RunContext) -> Option<(i64, i64)> {
+        None
     }
 
     fn find(&mut self, _block: &ImageFindBlock, _ctx: &mut RunContext) -> FindResult {

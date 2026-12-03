@@ -5,7 +5,8 @@ use crate::mouse::{
     mouse_send_groups, screen_tap_hold_ms, MouseInput, CURSOR_SETTLE_MS, CURSOR_TOLERANCE_PX,
 };
 use crate::platform::{
-    ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, MouseMove, TextUnit, UnicodeStroke,
+    ClickCommand, ClickKind, ClientButton, KeyCommand, KeyEdge, ModifierDown, MouseMove, TextUnit,
+    UnicodeStroke,
 };
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
@@ -187,6 +188,8 @@ pub struct RunContext {
     session_modifiers: ModifierDown,
     pub clicks: Vec<ClickCommand>,
     pub mouse_moves: Vec<MouseMove>,
+    /// Client button messages for a current-position tap into a known target window.
+    pub client_buttons: Vec<ClientButton>,
     pub text_units: Vec<TextUnit>,
     pub unicode_strokes: Vec<UnicodeStroke>,
     defer_retry: HashSet<i64>,
@@ -296,6 +299,7 @@ impl Default for RunContext {
             session_modifiers: ModifierDown::default(),
             clicks: Vec::new(),
             mouse_moves: Vec::new(),
+            client_buttons: Vec::new(),
             text_units: Vec::new(),
             unicode_strokes: Vec::new(),
             defer_retry: HashSet::new(),

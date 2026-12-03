@@ -472,11 +472,12 @@ mod tests {
     use crate::context::SYNTHETIC_SUPPRESS_MS;
     use crate::keyboard::KeyboardInput;
     use crate::mouse::{
-        MouseInput, MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, MOUSE_WHEEL, MOUSE_X_DOWN, MOUSE_X_UP,
-        WHEEL_DELTA, XBUTTON1,
+        MouseInput, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MOUSE_LEFT_DOWN, MOUSE_LEFT_UP, MOUSE_WHEEL,
+        MOUSE_X_DOWN, MOUSE_X_UP, WHEEL_DELTA, WM_LBUTTONDOWN, WM_LBUTTONUP, XBUTTON1,
     };
     use crate::platform::{
-        ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
+        ClickKind, ClientButton, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit,
+        UnicodeStroke,
     };
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
@@ -492,6 +493,7 @@ mod tests {
         held_keys: HashSet<i64>,
         finds: VecDeque<FindResult>,
         miss_limits: Vec<i64>,
+        cursor_client: VecDeque<Option<(i64, i64)>>,
     }
 
     impl Default for Script {
@@ -505,6 +507,7 @@ mod tests {
                 held_keys: HashSet::new(),
                 finds: VecDeque::new(),
                 miss_limits: Vec::new(),
+                cursor_client: VecDeque::new(),
             }
         }
     }
@@ -528,6 +531,10 @@ mod tests {
 
         fn key_physically_down(&mut self, virtual_key: i64, _ctx: &mut RunContext) -> bool {
             self.held_keys.contains(&virtual_key)
+        }
+
+        fn cursor_client_point(&mut self, _hwnd: u64, _ctx: &mut RunContext) -> Option<(i64, i64)> {
+            self.cursor_client.pop_front().flatten()
         }
 
         fn random_inclusive(&mut self, min: i64, max: i64) -> i64 {
@@ -1536,6 +1543,164 @@ mod tests {
         assert_eq!(ctx.input_pauses, vec![16]);
         assert_eq!(ctx.mouse_inputs.last().unwrap().flags, MOUSE_LEFT_UP);
         assert_eq!(ctx.mouse_inputs.last().unwrap().data, 0);
+    }
+
+    #[test]
+    fn current_position_standard_tap_posts_into_the_target() {
+        let mut tap = ClickBlock {
+            target: "CurrentPosition".into(),
+            x: 10,
+            y: 20,
+            last_match_relative_offset: false,
+            button: "Left".into(),
+            action: "Tap".into(),
+            count: 2,
+            use_client_coordinates: false,
+            ctrl: false,
+            alt: false,
+            shift: true,
+        };
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 42;
+        ctx.window_metrics = Some(crate::context::WindowMetrics {
+            frame: crate::context::TargetFrame {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            client_width: 100,
+            client_height: 80,
+            client_origin: Some((0, 0)),
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        });
+        let mut script = Script {
+            held_keys: HashSet::from([0x02]),
+            cursor_client: VecDeque::from([Some((-5, 90)), Some((4, 6))]),
+            ..Script::default()
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(script.sleeps, 0);
+        assert!(ctx.mouse_inputs.is_empty());
+        assert!(ctx.cursor_points.is_empty());
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert_eq!(ctx.input_pauses, vec![1]);
+        assert_eq!(ctx.key_edges.len(), 2);
+        assert_eq!(ctx.key_edges[0].virtual_key, 0x10);
+        assert!(ctx.key_edges[0].down);
+        assert!(!ctx.key_edges[1].down);
+        let position = (79_u32 << 16) | 0;
+        let down_keys = MK_SHIFT | MK_LBUTTON | MK_RBUTTON;
+        assert_eq!(
+            ctx.client_buttons,
+            vec![
+                ClientButton {
+                    hwnd: 42,
+                    message: WM_LBUTTONDOWN,
+                    keys: down_keys,
+                    position,
+                },
+                ClientButton {
+                    hwnd: 42,
+                    message: WM_LBUTTONUP,
+                    keys: down_keys & !MK_LBUTTON,
+                    position,
+                },
+                ClientButton {
+                    hwnd: 42,
+                    message: WM_LBUTTONDOWN,
+                    keys: down_keys,
+                    position: (6_u32 << 16) | 4,
+                },
+                ClientButton {
+                    hwnd: 42,
+                    message: WM_LBUTTONUP,
+                    keys: down_keys & !MK_LBUTTON,
+                    position: (6_u32 << 16) | 4,
+                },
+            ]
+        );
+
+        tap.shift = false;
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 42;
+        let mut script = Script {
+            cursor_client: VecDeque::from([Some((3, 4)), None]),
+            ..Script::default()
+        };
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert_eq!(ctx.input_pauses, vec![1]);
+        assert_eq!(ctx.client_buttons.len(), 2);
+        assert!(ctx.mouse_inputs.is_empty());
+        assert_eq!(ctx.client_buttons[0].position, (4_u32 << 16) | 3);
+
+        tap.shift = true;
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 42;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.client_buttons.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+        assert_eq!(ctx.key_edges.len(), 2);
+
+        tap.shift = false;
+        tap.count = 1;
+        tap.button = "WheelDown".into();
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 42;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.client_buttons.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 1);
+        assert_eq!(ctx.mouse_inputs[0].flags, MOUSE_WHEEL);
+
+        tap.button = "Left".into();
+        tap.action = "Down".into();
+        tap.count = 1;
+        let mut ctx = RunContext::default();
+        ctx.target_hwnd = 42;
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap.clone())],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.client_buttons.is_empty());
+        assert_eq!(ctx.mouse_inputs.len(), 1);
+        assert_eq!(ctx.mouse_inputs[0].flags, MOUSE_LEFT_DOWN);
+
+        tap.action = "Tap".into();
+        tap.ctrl = true;
+        let mut ctx = RunContext::default();
+        let workflow = Workflow {
+            blocks: vec![Block::Click(tap)],
+            loop_regions: Vec::new(),
+        };
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert!(ctx.client_buttons.is_empty());
+        assert!(ctx.input_pauses.is_empty());
+        assert_eq!(ctx.mouse_inputs[0].batch, ctx.mouse_inputs[1].batch);
+        assert!(ctx.key_edges.iter().any(|edge| edge.virtual_key == 0x11));
     }
 
     #[test]

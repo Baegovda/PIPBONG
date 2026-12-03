@@ -26,6 +26,27 @@ pub const MULTI_CLICK_GAP_MS: u32 = 8;
 pub const CURSOR_MULTI_CLICK_GAP_MS: u32 = 1;
 pub const WHEEL_REPEAT_GAP_MS: u32 = 10;
 pub const CURSOR_TOLERANCE_PX: i64 = 2;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const MK_LBUTTON: u32 = 0x0001;
+pub const MK_RBUTTON: u32 = 0x0002;
+pub const MK_SHIFT: u32 = 0x0004;
+pub const MK_CONTROL: u32 = 0x0008;
+pub const MK_MBUTTON: u32 = 0x0010;
+
+/// Down message, up message, and the key-state bit for a standard client button.
+pub fn standard_client_button(button: &str) -> Option<(u32, u32, u32)> {
+    match button {
+        "Left" => Some((WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON)),
+        "Right" => Some((WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON)),
+        "Middle" => Some((WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON)),
+        _ => None,
+    }
+}
 
 /// One `INPUT_MOUSE` record. `batch` groups records that share one `SendInput` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

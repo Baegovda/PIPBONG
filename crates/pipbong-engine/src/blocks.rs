@@ -12,10 +12,13 @@ use crate::context::{
 };
 use crate::hold_release::{client_move_lparam, mouse_move_key_state, MOUSE_MOVE_MESSAGE};
 use crate::keyboard::{KEY_PULSE_GAP_MS, KEY_TAP_HOLD_MS};
-use crate::mouse::{places_screen_cursor, repeat_gap_ms};
+use crate::mouse::{
+    places_screen_cursor, repeat_gap_ms, standard_client_button, CURSOR_MULTI_CLICK_GAP_MS,
+    MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT,
+};
 use crate::platform::{
-    ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, MouseMove,
-    Platform, TextUnit, UnicodeStroke,
+    ClickCommand, ClickKind, ClientButton, FindResult, ImageFindSources, KeyEdge, ModifierDown,
+    MouseMove, Platform, TextUnit, UnicodeStroke,
 };
 
 pub struct BlockOutcome {
@@ -543,7 +546,11 @@ fn execute_click<P: Platform>(
     }
     let applied = press_click_modifiers(block, ctx, platform);
     if block.target == "CurrentPosition" {
-        emit_repeated_clicks(block, ClickKind::CursorClick, 0, 0, ctx, platform);
+        if uses_client_cursor_tap(block, ctx) {
+            emit_client_cursor_taps(block, ctx, platform);
+        } else {
+            emit_repeated_clicks(block, ClickKind::CursorClick, 0, 0, ctx, platform);
+        }
         release_click_modifiers(block, applied, ctx, platform);
         maybe_pointer(ctx, None);
         return BlockOutcome::plain(true, format!("{action_name} · 현재 위치"));
@@ -724,6 +731,101 @@ fn release_click_modifiers<P: Platform>(
     if applied.0 {
         emit_modifier(ctx, platform, 0x11, false);
     }
+}
+
+fn uses_client_cursor_tap(block: &ClickBlock, ctx: &RunContext) -> bool {
+    ctx.target_hwnd != 0
+        && block.target == "CurrentPosition"
+        && click_is_tap(&block.action)
+        && standard_client_button(&block.button).is_some()
+}
+
+/// Posts a down and an up into the target client. A failed cursor lookup stops
+/// the remaining repeats. These taps are not `SendInput` packets and are not tracked.
+fn emit_client_cursor_taps<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+) {
+    let Some((down_msg, up_msg, own_bit)) = standard_client_button(&block.button) else {
+        return;
+    };
+    let times = click_times(block);
+    for index in 0..times {
+        let Some((raw_x, raw_y)) = platform.cursor_client_point(ctx.target_hwnd, ctx) else {
+            return;
+        };
+        let (x, y) = clamp_client_cursor(ctx, raw_x, raw_y);
+        let position = client_move_lparam(x, y);
+        let down_keys = client_button_down_keys(block, ctx, platform, own_bit);
+        ctx.client_buttons.push(ClientButton {
+            hwnd: ctx.target_hwnd,
+            message: down_msg,
+            keys: down_keys,
+            position,
+        });
+        ctx.client_buttons.push(ClientButton {
+            hwnd: ctx.target_hwnd,
+            message: up_msg,
+            keys: down_keys & !own_bit,
+            position,
+        });
+        if index + 1 < times {
+            ctx.note_input_pause(CURSOR_MULTI_CLICK_GAP_MS);
+        }
+    }
+}
+
+fn clamp_client_cursor(ctx: &RunContext, x: i64, y: i64) -> (i64, i64) {
+    let Some(metrics) = ctx.window_metrics.as_ref() else {
+        return (x, y);
+    };
+    let max_x = if metrics.client_width > 0 {
+        i64::from(metrics.client_width) - 1
+    } else {
+        0
+    };
+    let max_y = if metrics.client_height > 0 {
+        i64::from(metrics.client_height) - 1
+    } else {
+        0
+    };
+    (x.clamp(0, max_x), y.clamp(0, max_y))
+}
+
+fn client_button_down_keys<P: Platform>(
+    block: &ClickBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    own_bit: u32,
+) -> u32 {
+    let held = effective_modifiers(ctx, platform);
+    let mut keys = 0;
+    if block.shift || held.shift {
+        keys |= MK_SHIFT;
+    }
+    if block.ctrl || held.ctrl {
+        keys |= MK_CONTROL;
+    }
+    if own_bit != MK_LBUTTON && button_held(platform, ctx, "Left", 0x01) {
+        keys |= MK_LBUTTON;
+    }
+    if own_bit != MK_RBUTTON && button_held(platform, ctx, "Right", 0x02) {
+        keys |= MK_RBUTTON;
+    }
+    if own_bit != MK_MBUTTON && button_held(platform, ctx, "Middle", 0x04) {
+        keys |= MK_MBUTTON;
+    }
+    keys | own_bit
+}
+
+fn button_held<P: Platform>(
+    platform: &mut P,
+    ctx: &mut RunContext,
+    name: &str,
+    virtual_key: i64,
+) -> bool {
+    platform.key_physically_down(virtual_key, ctx) || ctx.synthetic_buttons.contains(name)
 }
 
 fn click_is_tap(action: &str) -> bool {
