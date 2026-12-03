@@ -3,13 +3,13 @@
 //! Supplied gray or BGR pixels are matched with `pipbong-vision`.
 //! A later search skips an already used hit only when another distinct copy exists.
 //! Color templates reject a grayscale region; Grayscale mode rejects a saturated one.
-//! When position memory is enabled, loop 1 stores every distinct hit as a percentage of the target frame and later loops replay that list without another capture. ROI correction keeps later loops inside the expanded first-match rectangle. A primed trigger action reuses the monitor match without another capture.
+//! When position memory is enabled, loop 1 stores every distinct hit as a percentage of the target frame and later loops replay that list without another capture. ROI correction keeps later loops inside the expanded first-match rectangle. A primed trigger action reuses the monitor match without another capture. Supplied window metrics turn a match center into a client click and a screen point.
 
 mod blocks;
 mod context;
 mod platform;
 mod runner;
 
-pub use context::{ProgressKind, RunContext, RunEvent, TargetFrame};
+pub use context::{ProgressKind, RunContext, RunEvent, TargetFrame, WindowMetrics};
 pub use platform::{ClickCommand, FindResult, ImageFindSources, KeyCommand, Platform, TextUnit};
 pub use runner::{run, RunResult};

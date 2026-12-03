@@ -1341,6 +1341,70 @@ mod tests {
     }
 
     #[test]
+    fn client_and_frame_sizes_choose_different_click_origins() {
+        let (needle, client_hay) = pattern();
+        let workflow = Workflow {
+            blocks: vec![
+                Block::ImageFind(image_block()),
+                click_last_match(false, 0, 0),
+            ],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.window_metrics = Some(crate::context::WindowMetrics {
+            frame: crate::context::TargetFrame {
+                x: 200,
+                y: 100,
+                width: 40,
+                height: 38,
+            },
+            client_width: 40,
+            client_height: 30,
+            client_origin: Some((200, 108)),
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        });
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone()], vec![client_hay]),
+        );
+        assert!(result.success);
+        assert_eq!(
+            finished_message(&ctx),
+            "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]"
+        );
+        assert_eq!(ctx.last_match, (14, 7));
+        assert_eq!(ctx.screen_point, (214, 115));
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (214, 115));
+
+        let (_, frame_hay) = pattern();
+        let mut ctx = RunContext::default();
+        ctx.window_metrics = Some(crate::context::WindowMetrics {
+            frame: crate::context::TargetFrame {
+                x: 200,
+                y: 100,
+                width: 40,
+                height: 30,
+            },
+            client_width: 36,
+            client_height: 22,
+            client_origin: Some((200, 108)),
+            virtual_origin: (0, 0),
+            custom_origin: (0, 0),
+        });
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle], vec![frame_hay]),
+        );
+        assert!(result.success);
+        assert_eq!(ctx.last_match, (14, -1));
+        assert_eq!(ctx.screen_point, (214, 107));
+        assert_eq!((ctx.clicks[0].x, ctx.clicks[0].y), (214, 107));
+    }
+
+    #[test]
     fn primed_trigger_reuses_the_monitor_match() {
         let (needle, hay) = pattern();
         let workflow = Workflow {

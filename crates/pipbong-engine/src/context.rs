@@ -93,6 +93,9 @@ pub struct RunContext {
     pub feature_roi_correction: bool,
     pub feature_roi_expand_percent: i64,
     pub target_frame: Option<TargetFrame>,
+    /// Client and frame origins used to turn a haystack point into a click.
+    /// Absent metrics keep the haystack point, so existing polls stay unchanged.
+    pub window_metrics: Option<WindowMetrics>,
     pub pointer_visual: bool,
     pub has_target_window: bool,
     pub events: Vec<RunEvent>,
@@ -125,6 +128,19 @@ pub struct TargetFrame {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+}
+
+/// Sizes and origins for `ScreenCapture::haystackTopLeftToPhysical`.
+/// `client_origin` is `ClientToScreen(0, 0)`. `None` means that call failed
+/// or there is no target window, so the click stays on the screen point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowMetrics {
+    pub frame: TargetFrame,
+    pub client_width: i32,
+    pub client_height: i32,
+    pub client_origin: Option<(i32, i32)>,
+    pub virtual_origin: (i32, i32),
+    pub custom_origin: (i32, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +181,7 @@ impl Default for RunContext {
             feature_roi_correction: false,
             feature_roi_expand_percent: 110,
             target_frame: None,
+            window_metrics: None,
             pointer_visual: false,
             has_target_window: false,
             events: Vec::new(),

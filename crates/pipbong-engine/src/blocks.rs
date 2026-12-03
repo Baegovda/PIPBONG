@@ -5,7 +5,8 @@ use pipbong_vision::{
 };
 
 use crate::context::{
-    regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame, WindowPercent,
+    regions_overlap, ProgressKind, RememberedHit, RunContext, RunEvent, TargetFrame, WindowMetrics,
+    WindowPercent,
 };
 use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
 
@@ -555,10 +556,11 @@ fn poll_image_find<P: Platform>(
         match_work_ms += (platform.now_ms() - started).max(0);
 
         if let Some(selected) = matched {
+            let (hay_w, hay_h) = image_size(search.as_ref());
             if let Some(image) = search.as_ref() {
                 remember_gray(image, &templates, block, &options, &selected, ctx);
             }
-            return finish_found(block, ctx, selected, polls, match_work_ms);
+            return finish_found(block, ctx, selected, polls, match_work_ms, hay_w, hay_h);
         }
 
         ctx.events.push(RunEvent::Progress {
@@ -566,13 +568,14 @@ fn poll_image_find<P: Platform>(
             kind: ProgressKind::ImageFindMiss,
         });
         if miss_limit_reached(max_misses, &mut misses) {
+            let (hay_w, hay_h) = image_size(search.as_ref());
             return FindResult {
                 matched: false,
                 message: "화면에서 찾지 못함".into(),
                 detection_failed: true,
                 confidence: best_confidence,
                 threshold: block.threshold,
-                point: if best_found { best_point } else { None },
+                point: attempt_point(block, ctx, best_found, best_point, hay_w, hay_h),
                 screen_point: None,
                 poll_attempts: polls,
                 match_duration_ms: match_work_ms,
@@ -646,23 +649,25 @@ fn poll_color_image_find<P: Platform>(
         }
         match_work_ms += (platform.now_ms() - started).max(0);
         if let Some(selected) = matched {
+            let (hay_w, hay_h) = image_size(search.as_ref());
             if let Some(image) = haystack.as_ref() {
                 remember_color(image, &templates, block, &options, &selected, ctx);
             }
-            return finish_found(block, ctx, selected, polls, match_work_ms);
+            return finish_found(block, ctx, selected, polls, match_work_ms, hay_w, hay_h);
         }
         ctx.events.push(RunEvent::Progress {
             index: ctx.active_block,
             kind: ProgressKind::ImageFindMiss,
         });
         if miss_limit_reached(max_misses, &mut misses) {
+            let (hay_w, hay_h) = image_size(search.as_ref());
             return FindResult {
                 matched: false,
                 message: "화면에서 찾지 못함".into(),
                 detection_failed: true,
                 confidence: best_confidence,
                 threshold: block.threshold,
-                point: if best_found { best_point } else { None },
+                point: attempt_point(block, ctx, best_found, best_point, hay_w, hay_h),
                 screen_point: None,
                 poll_attempts: polls,
                 match_duration_ms: match_work_ms,
@@ -820,14 +825,15 @@ fn replay_stored_hit(
         );
     };
     let (x, y, width, height) = rect;
-    let center = (i64::from(x + width / 2), i64::from(y + height / 2));
+    let screen = (i64::from(x + width / 2), i64::from(y + height / 2));
+    let click = screen_to_client(ctx, screen);
     ctx.events.push(RunEvent::Progress {
         index: ctx.active_block,
         kind: ProgressKind::ImageFindSuccess,
     });
     let mut message = format!(
         "루프 {} · 기억한 위치 · 일치도 {:.2} · ({},{})",
-        ctx.loop_number, hit.confidence, center.0, center.1
+        ctx.loop_number, hit.confidence, click.0, click.1
     );
     let file_name = std::path::Path::new(&hit.template_path)
         .file_name()
@@ -845,8 +851,8 @@ fn replay_stored_hit(
         detection_failed: false,
         confidence: hit.confidence,
         threshold: block.threshold,
-        point: Some(center),
-        screen_point: Some(center),
+        point: Some(click),
+        screen_point: Some(screen),
         poll_attempts: polls,
         match_duration_ms: match_work_ms,
     }
@@ -877,6 +883,8 @@ fn finish_found(
     selected: SelectedMatch,
     polls: i64,
     match_work_ms: i64,
+    hay_w: i32,
+    hay_h: i32,
 ) -> FindResult {
     record_roi_correction(block, ctx, &selected);
     for rect in &selected.rects {
@@ -889,17 +897,146 @@ fn finish_found(
     if let Some(replay) = replay_remembered(block, ctx, match_work_ms, polls) {
         return replay;
     }
+    let mapped = map_center(block, ctx, selected.point, hay_w, hay_h);
     FindResult {
         matched: true,
         message: selected.message,
         detection_failed: false,
         confidence: selected.confidence,
         threshold: block.threshold,
-        point: Some(selected.point),
-        screen_point: Some(selected.point),
+        point: Some(mapped.click),
+        screen_point: Some(mapped.screen),
         poll_attempts: polls,
         match_duration_ms: match_work_ms,
     }
+}
+
+struct MappedPoint {
+    click: (i64, i64),
+    screen: (i64, i64),
+}
+
+fn image_size<T: ImageExtent>(image: Option<&T>) -> (i32, i32) {
+    image.map(ImageExtent::extent).unwrap_or((0, 0))
+}
+
+trait ImageExtent {
+    fn extent(&self) -> (i32, i32);
+}
+
+impl ImageExtent for GrayImage {
+    fn extent(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+}
+
+impl ImageExtent for BgrImage {
+    fn extent(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+}
+
+fn attempt_point(
+    block: &ImageFindBlock,
+    ctx: &RunContext,
+    found: bool,
+    point: Option<(i64, i64)>,
+    hay_w: i32,
+    hay_h: i32,
+) -> Option<(i64, i64)> {
+    if !found {
+        return None;
+    }
+    point.map(|point| map_center(block, ctx, point, hay_w, hay_h).click)
+}
+
+fn map_center(
+    block: &ImageFindBlock,
+    ctx: &RunContext,
+    center: (i64, i64),
+    hay_w: i32,
+    hay_h: i32,
+) -> MappedPoint {
+    let Some(metrics) = ctx.window_metrics else {
+        return MappedPoint {
+            click: center,
+            screen: center,
+        };
+    };
+    let screen = haystack_to_physical(block, metrics, center, hay_w, hay_h);
+    MappedPoint {
+        click: screen_to_client_metrics(metrics, screen),
+        screen,
+    }
+}
+
+fn screen_to_client(ctx: &RunContext, screen: (i64, i64)) -> (i64, i64) {
+    ctx.window_metrics
+        .map(|metrics| screen_to_client_metrics(metrics, screen))
+        .unwrap_or(screen)
+}
+
+fn screen_to_client_metrics(metrics: WindowMetrics, screen: (i64, i64)) -> (i64, i64) {
+    match metrics.client_origin {
+        Some((x, y)) => (screen.0 - i64::from(x), screen.1 - i64::from(y)),
+        None => screen,
+    }
+}
+
+/// `ScreenCapture::haystackTopLeftToPhysical`. A client-sized capture uses the
+/// client origin. A frame-sized capture uses the frame origin, so a title bar
+/// is not added on top of client pixels.
+fn haystack_to_physical(
+    block: &ImageFindBlock,
+    metrics: WindowMetrics,
+    point: (i64, i64),
+    hay_w: i32,
+    hay_h: i32,
+) -> (i64, i64) {
+    let add = |origin_x: i32, origin_y: i32| {
+        (i64::from(origin_x) + point.0, i64::from(origin_y) + point.1)
+    };
+    match block.search_area.as_str() {
+        "TargetWindow" => {
+            if looks_like_client(
+                &metrics.frame,
+                metrics.client_width,
+                metrics.client_height,
+                hay_w,
+                hay_h,
+            ) {
+                if let Some((x, y)) = metrics.client_origin {
+                    return add(x, y);
+                }
+            }
+            if metrics.frame.width > 0 && metrics.frame.height > 0 {
+                return add(metrics.frame.x, metrics.frame.y);
+            }
+        }
+        "CustomRegion" => return add(metrics.custom_origin.0, metrics.custom_origin.1),
+        "FullScreen" => return add(metrics.virtual_origin.0, metrics.virtual_origin.1),
+        _ => {}
+    }
+    point
+}
+
+fn looks_like_client(
+    frame: &TargetFrame,
+    client_w: i32,
+    client_h: i32,
+    hay_w: i32,
+    hay_h: i32,
+) -> bool {
+    if client_w <= 0 || client_h <= 0 || hay_w <= 0 || hay_h <= 0 {
+        return false;
+    }
+    let near = |left: i32, right: i32| (left - right).abs() <= 2;
+    let client_sized = near(hay_w, client_w) && near(hay_h, client_h);
+    let frame_sized = frame.width > 0
+        && frame.height > 0
+        && near(hay_w, frame.width)
+        && near(hay_h, frame.height);
+    client_sized && !frame_sized
 }
 
 fn roi_correction_active(block: &ImageFindBlock, ctx: &RunContext) -> bool {
