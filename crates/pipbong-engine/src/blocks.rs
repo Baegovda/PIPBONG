@@ -1,7 +1,8 @@
 use pipbong_model::{Block, ClickBlock, ImageFindBlock, KeyPressBlock, TextBlock, WaitBlock};
+use pipbong_vision::{find_peak, meets_threshold, GrayImage, MatchHit, MatchOptions};
 
-use crate::context::RunContext;
-use crate::platform::{ClickCommand, ClickKind, Platform, TextUnit};
+use crate::context::{ProgressKind, RunContext, RunEvent};
+use crate::platform::{ClickCommand, ClickKind, FindResult, ImageFindSources, Platform, TextUnit};
 
 pub struct BlockOutcome {
     pub success: bool,
@@ -400,7 +401,11 @@ fn execute_image_find<P: Platform>(
     ctx: &mut RunContext,
     platform: &mut P,
 ) -> BlockOutcome {
-    let found = platform.find(block, ctx);
+    let found = if let Some(sources) = platform.image_find_sources(block) {
+        poll_image_find(block, ctx, platform, sources)
+    } else {
+        platform.find(block, ctx)
+    };
     ctx.poll_attempt = found.poll_attempts;
     if found.matched {
         if let Some(point) = found.point {
@@ -447,4 +452,288 @@ fn execute_image_find<P: Platform>(
             poll_attempts: found.poll_attempts,
         }
     }
+}
+
+fn poll_image_find<P: Platform>(
+    block: &ImageFindBlock,
+    ctx: &mut RunContext,
+    platform: &mut P,
+    sources: ImageFindSources,
+) -> FindResult {
+    let templates = match sources {
+        ImageFindSources::NoTemplates => {
+            return plain_find_failure("템플릿이 없습니다", block.threshold);
+        }
+        ImageFindSources::MissingFile(message) => {
+            return plain_find_failure(message, block.threshold);
+        }
+        ImageFindSources::Ready(images) => images,
+    };
+    if templates.is_empty() {
+        return plain_find_failure("템플릿이 없습니다", block.threshold);
+    }
+
+    let options = MatchOptions {
+        threshold: block.threshold,
+        multi_scale: block.multi_scale,
+        min_scale: block.min_scale,
+        max_scale: block.max_scale,
+        ..MatchOptions::default()
+    };
+    let monitor = ctx.trigger_monitor_block >= 0 && ctx.active_block == ctx.trigger_monitor_block;
+    let max_misses = effective_max_misses(block, ctx.max_miss_attempts, monitor);
+    let require_all = block.template_match_mode == "All";
+    let mut misses = 0i64;
+    let mut polls = 0i64;
+    let mut match_work_ms = 0i64;
+
+    loop {
+        polls += 1;
+        ctx.poll_attempt = polls;
+        if ctx.stop || !wait_while_paused(ctx, platform) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+
+        let started = platform.now_ms();
+        let haystack = platform.capture_image_find(block, ctx);
+        if ctx.stop {
+            match_work_ms += (platform.now_ms() - started).max(0);
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+        let haystack_usable = haystack
+            .as_ref()
+            .is_some_and(|image| !image.pixels.is_empty() && !is_mostly_black(image));
+
+        let mut best_confidence = 0.0;
+        let mut best_point = None;
+        let mut best_found = false;
+        let mut matched: Option<SelectedMatch> = None;
+        if let Some(haystack) = haystack.as_ref().filter(|_| haystack_usable) {
+            matched = select_templates(haystack, &templates, block, &options, require_all);
+            if matched.is_none() {
+                if let Some(peak) = strongest_peak(haystack, &templates, &options) {
+                    best_found = peak.found;
+                    best_confidence = if peak.found { peak.confidence } else { 0.0 };
+                    if peak.found {
+                        best_point = Some((i64::from(peak.center_x), i64::from(peak.center_y)));
+                    }
+                }
+            }
+        }
+        match_work_ms += (platform.now_ms() - started).max(0);
+
+        if let Some(selected) = matched {
+            ctx.events.push(RunEvent::Progress {
+                index: ctx.active_block,
+                kind: ProgressKind::ImageFindSuccess,
+            });
+            return FindResult {
+                matched: true,
+                message: selected.message,
+                detection_failed: false,
+                confidence: selected.confidence,
+                threshold: block.threshold,
+                point: Some(selected.point),
+                screen_point: Some(selected.point),
+                poll_attempts: polls,
+                match_duration_ms: match_work_ms,
+            };
+        }
+
+        ctx.events.push(RunEvent::Progress {
+            index: ctx.active_block,
+            kind: ProgressKind::ImageFindMiss,
+        });
+        if miss_limit_reached(max_misses, &mut misses) {
+            return FindResult {
+                matched: false,
+                message: "화면에서 찾지 못함".into(),
+                detection_failed: true,
+                confidence: best_confidence,
+                threshold: block.threshold,
+                point: if best_found { best_point } else { None },
+                screen_point: None,
+                poll_attempts: polls,
+                match_duration_ms: match_work_ms,
+            };
+        }
+        if !sleep_unless_stopped(platform, ctx, block.poll_interval_ms) {
+            return stopped_find(block.threshold, polls, match_work_ms);
+        }
+    }
+}
+
+struct SelectedMatch {
+    message: String,
+    confidence: f64,
+    point: (i64, i64),
+}
+
+fn select_templates(
+    haystack: &GrayImage,
+    templates: &[GrayImage],
+    block: &ImageFindBlock,
+    options: &MatchOptions,
+    require_all: bool,
+) -> Option<SelectedMatch> {
+    let mut hits = Vec::new();
+    for (index, template) in templates.iter().enumerate() {
+        let peak = find_peak(haystack, template, options).ok()?;
+        if !peak.found || !meets_threshold(peak.confidence, options.threshold) {
+            if !require_all {
+                continue;
+            }
+            return None;
+        }
+        hits.push((index, peak));
+        if !require_all {
+            break;
+        }
+    }
+    if require_all && hits.len() != templates.len() {
+        return None;
+    }
+    let (index, peak) = hits.first()?;
+    let mut message = format!(
+        "화면에서 찾음 · 일치도 {:.2} · ({},{}) [{}]",
+        peak.confidence,
+        peak.center_x,
+        peak.center_y,
+        template_file_name(block, *index)
+    );
+    if require_all && templates.len() > 1 {
+        message.push_str(&format!(" (모두 {}개", templates.len()));
+        for (_, hit) in &hits {
+            message.push_str(&format!(", {}", hit.confidence));
+        }
+        message.push(')');
+    }
+    Some(SelectedMatch {
+        message,
+        confidence: peak.confidence,
+        point: (i64::from(peak.center_x), i64::from(peak.center_y)),
+    })
+}
+
+fn strongest_peak(
+    haystack: &GrayImage,
+    templates: &[GrayImage],
+    options: &MatchOptions,
+) -> Option<MatchHit> {
+    let mut best: Option<MatchHit> = None;
+    for template in templates {
+        let peak = find_peak(haystack, template, options).ok()?;
+        let replace = match &best {
+            Some(current) => peak.found && (!current.found || peak.confidence > current.confidence),
+            None => true,
+        };
+        if replace {
+            best = Some(peak);
+        }
+    }
+    best
+}
+
+fn effective_max_misses(block: &ImageFindBlock, configured: i64, monitor: bool) -> i64 {
+    if monitor {
+        return 0;
+    }
+    let mut max_misses = configured.max(0);
+    if block.return_to_previous {
+        max_misses = max_misses.max(block.return_to_previous_miss_limit.max(1));
+    }
+    if max_misses <= 0 && block.retry_after_next {
+        max_misses = 1;
+    }
+    max_misses
+}
+
+fn miss_limit_reached(max_misses: i64, misses: &mut i64) -> bool {
+    if max_misses <= 0 {
+        return false;
+    }
+    *misses += 1;
+    *misses >= max_misses
+}
+
+fn is_mostly_black(image: &GrayImage) -> bool {
+    if image.width <= 0 || image.height <= 0 || image.pixels.is_empty() {
+        return true;
+    }
+    let step = 1.max(image.width.min(image.height) / 64);
+    let mut sum = 0.0;
+    let mut count = 0i32;
+    let mut y = 0;
+    while y < image.height {
+        let mut x = 0;
+        while x < image.width {
+            let index = (y * image.width + x) as usize;
+            if let Some(pixel) = image.pixels.get(index) {
+                sum += f64::from(*pixel);
+                count += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    count == 0 || sum / f64::from(count) < 8.0
+}
+
+fn template_file_name(block: &ImageFindBlock, index: usize) -> String {
+    block
+        .templates
+        .get(index)
+        .map(|path| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn plain_find_failure(message: impl Into<String>, threshold: f64) -> FindResult {
+    FindResult {
+        matched: false,
+        message: message.into(),
+        detection_failed: false,
+        confidence: 0.0,
+        threshold,
+        point: None,
+        screen_point: None,
+        poll_attempts: -1,
+        match_duration_ms: -1,
+    }
+}
+
+fn stopped_find(threshold: f64, polls: i64, match_work_ms: i64) -> FindResult {
+    FindResult {
+        matched: false,
+        message: "사용자가 중지함".into(),
+        detection_failed: false,
+        confidence: 0.0,
+        threshold,
+        point: None,
+        screen_point: None,
+        poll_attempts: polls,
+        match_duration_ms: match_work_ms,
+    }
+}
+
+fn sleep_unless_stopped<P: Platform>(
+    platform: &mut P,
+    ctx: &mut RunContext,
+    delay_ms: i64,
+) -> bool {
+    let mut remaining = delay_ms.max(0);
+    while remaining > 0 {
+        if ctx.stop || !wait_while_paused(ctx, platform) {
+            return false;
+        }
+        let step = remaining.min(10);
+        platform.sleep_ms(step, ctx);
+        remaining -= step;
+    }
+    !ctx.stop
 }

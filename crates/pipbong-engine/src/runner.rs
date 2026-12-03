@@ -465,8 +465,10 @@ fn last_image_find(workflow: &Workflow) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{ClickKind, FindResult, TextUnit};
+    use crate::platform::{ClickKind, FindResult, ImageFindSources, TextUnit};
+    use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
+    use pipbong_vision::GrayImage;
     use std::collections::VecDeque;
 
     struct Script {
@@ -881,5 +883,214 @@ mod tests {
         assert_eq!(result.message, "반복 구간이 너무 깊게 중첩됨");
         assert_eq!(ctx.nesting_depth, 8);
         assert!(messages(&ctx).is_empty());
+    }
+
+    struct Pixels {
+        templates: Vec<GrayImage>,
+        frames: VecDeque<GrayImage>,
+        missing: Option<String>,
+        stop_on_capture: Option<i32>,
+        captures: i32,
+        sleeps: i32,
+        stop_after_sleeps: Option<i32>,
+    }
+
+    impl Platform for Pixels {
+        fn sleep_ms(&mut self, _ms: i64, ctx: &mut RunContext) {
+            self.sleeps += 1;
+            if self.stop_after_sleeps == Some(self.sleeps) {
+                ctx.stop = true;
+            }
+        }
+
+        fn image_find_sources(&mut self, block: &ImageFindBlock) -> Option<ImageFindSources> {
+            if let Some(message) = &self.missing {
+                return Some(ImageFindSources::MissingFile(message.clone()));
+            }
+            if block.templates.iter().all(|path| path.is_empty()) {
+                return Some(ImageFindSources::NoTemplates);
+            }
+            Some(ImageFindSources::Ready(self.templates.clone()))
+        }
+
+        fn capture_image_find(
+            &mut self,
+            _block: &ImageFindBlock,
+            ctx: &mut RunContext,
+        ) -> Option<GrayImage> {
+            self.captures += 1;
+            if self.stop_on_capture == Some(self.captures) {
+                ctx.stop = true;
+            }
+            self.frames.pop_front()
+        }
+    }
+
+    fn pattern() -> (GrayImage, GrayImage) {
+        let mut needle = vec![30u8; 8 * 6];
+        needle[1] = 250;
+        needle[8 * 4 + 6] = 5;
+        let needle = GrayImage::new(8, 6, needle).expect("needle");
+        let mut hay = GrayImage::filled(40, 30, 20).expect("hay");
+        hay.paste(&needle, 10, 4);
+        (needle, hay)
+    }
+
+    fn finder(templates: Vec<GrayImage>, frames: Vec<GrayImage>) -> Pixels {
+        Pixels {
+            templates,
+            frames: frames.into(),
+            missing: None,
+            stop_on_capture: None,
+            captures: 0,
+            sleeps: 0,
+            stop_after_sleeps: None,
+        }
+    }
+
+    fn image_block() -> ImageFindBlock {
+        let mut block = ImageFindBlock::default();
+        block.templates.push("shots/mark.png".into());
+        block.poll_interval_ms = 0;
+        block
+    }
+
+    #[test]
+    fn pixel_search_follows_the_poll_loop() {
+        let (needle, hay) = pattern();
+        let mut block = image_block();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone()], vec![hay]),
+        );
+        assert!(result.success);
+        assert_eq!(result.message, "정상 완료");
+        assert_eq!(
+            finished_message(&ctx),
+            "화면에서 찾음 · 일치도 1.00 · (14,7) [mark.png]"
+        );
+        assert!(ctx.has_last_match);
+        assert_eq!(ctx.last_match, (14, 7));
+
+        let mut ctx = RunContext::default();
+        ctx.max_miss_attempts = 2;
+        let blank = GrayImage::filled(40, 30, 20).expect("blank");
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone()], vec![blank.clone(), blank.clone()]),
+        );
+        assert!(!result.success);
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert!(ctx.detection_failed);
+        assert_eq!(finished_attempts(&ctx), 2);
+
+        let black = GrayImage::filled(40, 30, 0).expect("black");
+        let (_, hay) = pattern();
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone()], vec![black, hay]),
+        );
+        assert!(result.success);
+        assert_eq!(finished_attempts(&ctx), 2);
+
+        block.return_to_previous = true;
+        block.return_to_previous_miss_limit = 3;
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone()], vec![blank.clone(); 3]),
+        );
+        assert_eq!(result.message, "화면에서 찾지 못함");
+        assert_eq!(finished_attempts(&ctx), 3);
+
+        let mut pixels = finder(vec![needle.clone()], vec![blank.clone()]);
+        pixels.stop_after_sleeps = Some(1);
+        block.poll_interval_ms = 30;
+        block.return_to_previous = false;
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block.clone())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert_eq!(result.message, "사용자가 중지함");
+        assert!(!ctx.detection_failed);
+        assert_eq!(finished_attempts(&ctx), 1);
+        assert_eq!(pixels.sleeps, 1);
+
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(ImageFindBlock::default())],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(&workflow, &mut ctx, &mut finder(Vec::new(), Vec::new()));
+        assert_eq!(result.message, "템플릿이 없습니다");
+        assert!(!ctx.detection_failed);
+
+        block.poll_interval_ms = 0;
+        block.template_match_mode = "All".into();
+        block.templates.push("shots/other.png".into());
+        let (_, hay) = pattern();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(block)],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        let result = run(
+            &workflow,
+            &mut ctx,
+            &mut finder(vec![needle.clone(), needle.clone()], vec![hay]),
+        );
+        assert!(result.success);
+        assert!(finished_message(&ctx).contains("(모두 2개, 1, 1)"));
+
+        let watched = image_block();
+        let workflow = Workflow {
+            blocks: vec![Block::ImageFind(watched)],
+            loop_regions: Vec::new(),
+        };
+        let mut pixels = finder(vec![needle], vec![blank.clone(), blank.clone(), blank]);
+        pixels.stop_on_capture = Some(3);
+        let mut ctx = RunContext::default();
+        ctx.trigger_monitor_block = 0;
+        let result = run(&workflow, &mut ctx, &mut pixels);
+        assert_eq!(result.message, "사용자가 중지함");
+        assert_eq!(finished_attempts(&ctx), 3);
+        assert_eq!(pixels.captures, 3);
+        assert!(!ctx.detection_failed);
+    }
+
+    fn finished_message(ctx: &RunContext) -> String {
+        ctx.events
+            .iter()
+            .find_map(|event| match event {
+                RunEvent::Finished { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn finished_attempts(ctx: &RunContext) -> i64 {
+        ctx.events
+            .iter()
+            .find_map(|event| match event {
+                RunEvent::Finished { poll_attempts, .. } => Some(*poll_attempts),
+                _ => None,
+            })
+            .unwrap_or(-1)
     }
 }

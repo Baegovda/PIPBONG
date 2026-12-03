@@ -1,4 +1,5 @@
 use pipbong_model::{ImageFindBlock, KeyPressBlock};
+use pipbong_vision::GrayImage;
 
 use crate::context::RunContext;
 
@@ -82,6 +83,14 @@ impl FindResult {
     }
 }
 
+/// Pixel search is optional. `None` keeps the scripted [`Platform::find`] path.
+#[derive(Debug, Clone)]
+pub enum ImageFindSources {
+    NoTemplates,
+    MissingFile(String),
+    Ready(Vec<GrayImage>),
+}
+
 pub trait Platform {
     fn now_ms(&mut self) -> i64 {
         0
@@ -114,5 +123,17 @@ pub trait Platform {
 
     fn find(&mut self, _block: &ImageFindBlock, _ctx: &mut RunContext) -> FindResult {
         FindResult::miss()
+    }
+
+    fn image_find_sources(&mut self, _block: &ImageFindBlock) -> Option<ImageFindSources> {
+        None
+    }
+
+    fn capture_image_find(
+        &mut self,
+        _block: &ImageFindBlock,
+        _ctx: &mut RunContext,
+    ) -> Option<GrayImage> {
+        None
     }
 }

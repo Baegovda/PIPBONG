@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 pipbong-model = { path = "../pipbong-model" }
+pipbong-vision = { path = "../pipbong-vision" }

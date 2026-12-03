@@ -154,6 +154,7 @@ name = "pipbong-engine"
 version = "0.1.0"
 dependencies = [
  "pipbong-model",
+ "pipbong-vision",
 ]
 
 [[package]]
