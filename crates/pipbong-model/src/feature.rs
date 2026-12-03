@@ -258,11 +258,11 @@ impl Feature {
         self.loop_interval_random_range = enabled;
     }
 
-    pub(crate) fn hotkey_virtual_key(&self) -> i64 {
+    pub fn hotkey_virtual_key(&self) -> i64 {
         self.hotkey_virtual_key
     }
 
-    pub(crate) fn set_hotkey(&mut self, virtual_key: i64, ctrl: bool, alt: bool, shift: bool) {
+    pub fn set_hotkey(&mut self, virtual_key: i64, ctrl: bool, alt: bool, shift: bool) {
         self.hotkey_virtual_key = virtual_key;
         self.hotkey_ctrl = ctrl;
         self.hotkey_alt = alt;
