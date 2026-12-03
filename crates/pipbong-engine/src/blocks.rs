@@ -578,6 +578,7 @@ fn remember_tracked_edge(ctx: &mut RunContext, edge: KeyEdge) {
         0x10 | 0xA0 | 0xA1 => ctx.pipbong_shift = edge.down,
         _ => {}
     }
+    ctx.note_tracked_key(edge.virtual_key, edge.down);
 }
 
 fn emit_modifier(ctx: &mut RunContext, platform: &mut impl Platform, virtual_key: i64, down: bool) {
@@ -686,6 +687,7 @@ fn note_mouse(ctx: &mut RunContext, button: &str, down: bool) {
     } else {
         ctx.synthetic_buttons.remove(button);
     }
+    ctx.note_tracked_button(button);
 }
 
 fn click_times(block: &ClickBlock) -> i64 {

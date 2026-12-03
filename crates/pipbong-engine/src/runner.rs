@@ -469,6 +469,7 @@ fn last_image_find(workflow: &Workflow) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::SYNTHETIC_SUPPRESS_MS;
     use crate::platform::{
         ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit,
     };
@@ -1267,6 +1268,115 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tracked_input_suppresses_user_interrupt_for_300ms() {
+        let mut ctx = RunContext::default();
+        ctx.now_ms = 1_000;
+        let result = run(
+            &Workflow {
+                blocks: vec![key_q()],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut Script::default(),
+        );
+        assert!(result.success);
+        assert!(ctx.synthetic_keys.is_empty());
+        assert!(ctx.ever_injected_key(81));
+        assert_eq!(
+            ctx.synthetic_suppress_until(81),
+            Some(1_000 + SYNTHETIC_SUPPRESS_MS)
+        );
+        assert!(ctx.should_suppress_interrupt(81));
+        ctx.now_ms = 1_299;
+        assert!(ctx.should_suppress_interrupt(81));
+        ctx.now_ms = 1_300;
+        assert!(!ctx.should_suppress_interrupt(81));
+        assert!(ctx.ever_injected_key(81));
+
+        let mut ctx = RunContext::default();
+        let down = KeyPressBlock {
+            action: "Down".into(),
+            ..key_press(81)
+        };
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::KeyPress(down), key_q()],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut Script::default(),
+        );
+        assert!(result.success);
+        assert!(ctx.synthetic_keys.contains(&81));
+        assert_eq!(
+            ctx.synthetic_suppress_until(81),
+            Some(SYNTHETIC_SUPPRESS_MS)
+        );
+
+        let mut ctx = RunContext::default();
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::Click(hold_cleared())],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut Script::default(),
+        );
+        assert!(result.success);
+        assert!(ctx.synthetic_buttons.is_empty());
+        assert!(ctx.injected_buttons.contains("Left"));
+        assert!(ctx.should_suppress_interrupt(0x01));
+        ctx.now_ms = SYNTHETIC_SUPPRESS_MS;
+        assert!(!ctx.should_suppress_interrupt(0x01));
+
+        let mut ctx = RunContext::default();
+        let mut wheel = hold_cleared();
+        wheel.button = "WheelDown".into();
+        wheel.action = "Down".into();
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::Click(wheel)],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut Script::default(),
+        );
+        assert!(result.success);
+        assert!(!ctx.should_suppress_interrupt(0));
+        assert!(ctx.synthetic_suppress_until(0).is_none());
+
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::KeyPress(KeyPressBlock {
+                    action: "Down".into(),
+                    ..key_press(81)
+                })],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut Script::default(),
+        );
+        assert!(result.success);
+        ctx.end_input_session();
+        assert!(!ctx.ever_injected_key(81));
+        assert!(!ctx.should_suppress_interrupt(81));
+        assert!(ctx.injected_buttons.is_empty());
+    }
+
+    fn key_press(virtual_key: i64) -> KeyPressBlock {
+        KeyPressBlock {
+            virtual_key,
+            action: "Tap".into(),
+            use_main_key: true,
+            ctrl_action: "None".into(),
+            alt_action: "None".into(),
+            shift_action: "None".into(),
+        }
     }
 
     fn hold_cleared() -> ClickBlock {

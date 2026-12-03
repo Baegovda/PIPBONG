@@ -3,6 +3,29 @@ use std::collections::{HashMap, HashSet};
 use crate::platform::{ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit};
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
+pub const SYNTHETIC_SUPPRESS_MS: i64 = 300;
+
+fn mouse_virtual_key(button: &str) -> i64 {
+    match button {
+        "Left" => 0x01,
+        "Right" => 0x02,
+        "Middle" => 0x04,
+        "Back" => 0x05,
+        "Forward" => 0x06,
+        _ => 0,
+    }
+}
+
+fn button_for_mouse_vk(virtual_key: i64) -> Option<&'static str> {
+    match virtual_key {
+        0x01 => Some("Left"),
+        0x02 => Some("Right"),
+        0x04 => Some("Middle"),
+        0x05 => Some("Back"),
+        0x06 => Some("Forward"),
+        _ => None,
+    }
+}
 
 fn normalize_modifier_vk(virtual_key: i64) -> i64 {
     match virtual_key {
@@ -133,6 +156,11 @@ pub struct RunContext {
     /// Buttons this run has pressed at least once. A tap removes the hold but
     /// leaves this set until the input session ends.
     pub injected_buttons: HashSet<String>,
+    /// Virtual keys this run has pressed at least once. A release leaves the key here.
+    pub injected_keys: HashSet<i64>,
+    /// Host clock in milliseconds. Tracked presses and releases ignore user input for 300 ms.
+    pub now_ms: i64,
+    suppress_until: HashMap<i64, i64>,
     input_session_active: bool,
     session_modifiers: ModifierDown,
     pub clicks: Vec<ClickCommand>,
@@ -228,6 +256,9 @@ impl Default for RunContext {
             synthetic_keys: HashSet::new(),
             synthetic_buttons: HashSet::new(),
             injected_buttons: HashSet::new(),
+            injected_keys: HashSet::new(),
+            now_ms: 0,
+            suppress_until: HashMap::new(),
             input_session_active: false,
             session_modifiers: ModifierDown::default(),
             clicks: Vec::new(),
@@ -276,7 +307,59 @@ impl RunContext {
             self.pipbong_shift = false;
         }
         self.injected_buttons.clear();
+        self.injected_keys.clear();
+        self.suppress_until.clear();
         self.input_session_active = false;
+    }
+
+    /// A tracked press or release. The key stays injected until the session ends.
+    pub fn note_tracked_key(&mut self, virtual_key: i64, down: bool) {
+        if down {
+            self.injected_keys.insert(virtual_key);
+        }
+        self.extend_suppress(virtual_key);
+    }
+
+    /// A tracked mouse button. The suppress key is the Win32 mouse virtual key.
+    pub fn note_tracked_button(&mut self, button: &str) {
+        self.extend_suppress(mouse_virtual_key(button));
+    }
+
+    pub fn ever_injected_key(&self, virtual_key: i64) -> bool {
+        self.injected_keys.contains(&virtual_key)
+    }
+
+    pub fn synthetic_suppress_until(&self, virtual_key: i64) -> Option<i64> {
+        self.suppress_until.get(&virtual_key).copied()
+    }
+
+    /// True while this run holds the key or button, or the 300 ms grace has not elapsed.
+    pub fn should_suppress_interrupt(&self, virtual_key: i64) -> bool {
+        if self.synthetic_keys.contains(&virtual_key) {
+            return true;
+        }
+        if let Some(button) = button_for_mouse_vk(virtual_key) {
+            if self.synthetic_buttons.contains(button) {
+                return true;
+            }
+        }
+        self.suppress_until
+            .get(&virtual_key)
+            .is_some_and(|until| self.now_ms < *until)
+    }
+
+    fn extend_suppress(&mut self, virtual_key: i64) {
+        if virtual_key <= 0 {
+            return;
+        }
+        let until = self.now_ms.saturating_add(SYNTHETIC_SUPPRESS_MS);
+        match self.suppress_until.get_mut(&virtual_key) {
+            Some(existing) if *existing >= until => {}
+            Some(existing) => *existing = until,
+            None => {
+                self.suppress_until.insert(virtual_key, until);
+            }
+        }
     }
 
     fn emit_key_releases(&mut self) {
