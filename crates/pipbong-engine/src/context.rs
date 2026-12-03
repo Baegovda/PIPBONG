@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::platform::{ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit};
+use crate::platform::{
+    ClickCommand, ClickKind, KeyCommand, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
+};
 
 pub const MAX_NESTING_DEPTH: i64 = 8;
 pub const SYNTHETIC_SUPPRESS_MS: i64 = 300;
@@ -169,6 +171,7 @@ pub struct RunContext {
     session_modifiers: ModifierDown,
     pub clicks: Vec<ClickCommand>,
     pub text_units: Vec<TextUnit>,
+    pub unicode_strokes: Vec<UnicodeStroke>,
     defer_retry: HashSet<i64>,
     return_counts: HashMap<i64, i64>,
     retry_counts: HashMap<i64, i64>,
@@ -269,6 +272,7 @@ impl Default for RunContext {
             session_modifiers: ModifierDown::default(),
             clicks: Vec::new(),
             text_units: Vec::new(),
+            unicode_strokes: Vec::new(),
             defer_retry: HashSet::new(),
             return_counts: HashMap::new(),
             retry_counts: HashMap::new(),
@@ -577,6 +581,10 @@ impl RunContext {
 
     pub fn record_text_unit(&mut self, unit: TextUnit) {
         self.text_units.push(unit);
+    }
+
+    pub fn record_unicode(&mut self, stroke: UnicodeStroke) {
+        self.unicode_strokes.push(stroke);
     }
 
     pub fn record_key(&mut self, command: KeyCommand) {

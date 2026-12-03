@@ -471,7 +471,7 @@ mod tests {
     use super::*;
     use crate::context::SYNTHETIC_SUPPRESS_MS;
     use crate::platform::{
-        ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit,
+        ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, TextUnit, UnicodeStroke,
     };
     use pipbong_model::ImageFindBlock;
     use pipbong_model::{ClickBlock, KeyPressBlock, LoopRegion, TextBlock, WaitBlock};
@@ -706,6 +706,14 @@ mod tests {
             ctx.key_edges,
             vec![
                 KeyEdge {
+                    virtual_key: 0x0D,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x0D,
+                    down: false
+                },
+                KeyEdge {
                     virtual_key: 81,
                     down: true
                 },
@@ -715,6 +723,113 @@ mod tests {
                 }
             ]
         );
+        assert_eq!(
+            ctx.unicode_strokes,
+            vec![
+                UnicodeStroke {
+                    scan: b'A' as u16,
+                    down: true
+                },
+                UnicodeStroke {
+                    scan: b'A' as u16,
+                    down: false
+                },
+                UnicodeStroke {
+                    scan: b'B' as u16,
+                    down: true
+                },
+                UnicodeStroke {
+                    scan: b'B' as u16,
+                    down: false
+                }
+            ]
+        );
+        assert!(ctx.keys.iter().all(|key| key.virtual_key != 0x0D));
+    }
+
+    #[test]
+    fn text_types_unicode_without_tracking_and_tabs_like_a_key() {
+        let workflow = Workflow {
+            blocks: vec![text("가\t😀")],
+            loop_regions: Vec::new(),
+        };
+        let mut ctx = RunContext::default();
+        ctx.now_ms = 1000;
+        let result = run(&workflow, &mut ctx, &mut Script::default());
+        assert!(result.success);
+        assert_eq!(
+            ctx.unicode_strokes,
+            vec![
+                UnicodeStroke {
+                    scan: 0xAC00,
+                    down: true
+                },
+                UnicodeStroke {
+                    scan: 0xAC00,
+                    down: false
+                },
+                UnicodeStroke {
+                    scan: 0xD83D,
+                    down: true
+                },
+                UnicodeStroke {
+                    scan: 0xD83D,
+                    down: false
+                },
+                UnicodeStroke {
+                    scan: 0xDE00,
+                    down: true
+                },
+                UnicodeStroke {
+                    scan: 0xDE00,
+                    down: false
+                }
+            ]
+        );
+        assert_eq!(
+            ctx.key_edges,
+            vec![
+                KeyEdge {
+                    virtual_key: 0x09,
+                    down: true
+                },
+                KeyEdge {
+                    virtual_key: 0x09,
+                    down: false
+                }
+            ]
+        );
+        assert!(ctx.keys.is_empty());
+        assert!(ctx.synthetic_keys.is_empty());
+        assert!(ctx.ever_injected_key(0x09));
+        assert!(!ctx.ever_injected_key(0xAC00));
+        assert!(ctx.should_suppress_interrupt(0x09));
+        assert!(!ctx.should_suppress_interrupt(0xAC00));
+
+        let mut ctx = RunContext::default();
+        ctx.now_ms = 50;
+        ctx.synthetic_keys.insert(0x0D);
+        ctx.note_tracked_key(0x0D, true);
+        let workflow = Workflow {
+            blocks: vec![text("\n")],
+            loop_regions: Vec::new(),
+        };
+        let mut script = Script {
+            held_keys: HashSet::from([0x0D]),
+            ..Script::default()
+        };
+        let result = run(&workflow, &mut ctx, &mut script);
+        assert!(result.success);
+        assert!(ctx.unicode_strokes.is_empty());
+        assert_eq!(
+            ctx.key_edges,
+            vec![KeyEdge {
+                virtual_key: 0x0D,
+                down: false
+            }]
+        );
+        assert!(ctx.synthetic_keys.contains(&0x0D));
+        assert_eq!(ctx.synthetic_suppress_until(0x0D), Some(350));
     }
 
     #[test]

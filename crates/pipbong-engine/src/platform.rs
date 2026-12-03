@@ -10,6 +10,13 @@ pub enum TextUnit {
     Scalar(u16),
 }
 
+/// One Unicode key edge. `scan` is the UTF-16 unit and the virtual key stays 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnicodeStroke {
+    pub scan: u16,
+    pub down: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCommand {
     pub virtual_key: i64,
@@ -120,6 +127,10 @@ pub trait Platform {
 
     fn send_text_unit(&mut self, unit: TextUnit, ctx: &mut RunContext) {
         ctx.record_text_unit(unit);
+    }
+
+    fn send_unicode(&mut self, stroke: UnicodeStroke, ctx: &mut RunContext) {
+        ctx.record_unicode(stroke);
     }
 
     fn send_key(&mut self, block: &KeyPressBlock, ctx: &mut RunContext) {

@@ -12,7 +12,7 @@ use crate::context::{
 };
 use crate::platform::{
     ClickCommand, ClickKind, FindResult, ImageFindSources, KeyEdge, ModifierDown, Platform,
-    TextUnit,
+    TextUnit, UnicodeStroke,
 };
 
 pub struct BlockOutcome {
@@ -112,7 +112,7 @@ fn execute_text<P: Platform>(
         if ctx.stop || !wait_while_paused(ctx, platform) {
             return BlockOutcome::plain(false, "텍스트 입력 중 중지됨");
         }
-        platform.send_text_unit(unit, ctx);
+        type_text_unit(unit, ctx, platform);
     }
     BlockOutcome::plain(
         true,
@@ -139,6 +139,40 @@ fn collapse_text(value: &str) -> String {
         collapsed.extend_from_slice(b"...");
     }
     String::from_utf8_lossy(&collapsed).into_owned()
+}
+
+fn type_text_unit<P: Platform>(unit: TextUnit, ctx: &mut RunContext, platform: &mut P) {
+    platform.send_text_unit(unit.clone(), ctx);
+    match unit {
+        TextUnit::Enter => type_virtual_tap(0x0D, ctx, platform),
+        TextUnit::Tab => type_virtual_tap(0x09, ctx, platform),
+        TextUnit::Scalar(scan) => {
+            for down in [true, false] {
+                platform.send_unicode(UnicodeStroke { scan, down }, ctx);
+            }
+        }
+    }
+}
+
+/// Enter and Tab use the same tap as a key block. A Unicode unit does not.
+fn type_virtual_tap<P: Platform>(virtual_key: i64, ctx: &mut RunContext, platform: &mut P) {
+    let block = KeyPressBlock {
+        virtual_key,
+        action: "Tap".into(),
+        use_main_key: true,
+        ctrl_action: String::new(),
+        alt_action: String::new(),
+        shift_action: String::new(),
+    };
+    let user_main_down = platform.key_physically_down(virtual_key, ctx);
+    let held = effective_modifiers(ctx, platform);
+    let synthetic = ctx.synthetic_keys.clone();
+    for stroke in key_edges(&block, held, &synthetic, user_main_down) {
+        if stroke.tracked {
+            remember_tracked_edge(ctx, stroke.edge);
+        }
+        platform.send_key_edge(stroke.edge, ctx);
+    }
 }
 
 fn text_units(text: &str) -> Vec<TextUnit> {
