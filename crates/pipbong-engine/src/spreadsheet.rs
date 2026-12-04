@@ -6,11 +6,16 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::reliability::{cell_reference, evaluate_formula, FormulaError};
+use crate::reliability::{
+    cell_reference, evaluate_formula, shift_formula_references_at_or_after,
+    shift_formula_references_for_column_delete, shift_formula_references_for_row_delete,
+    shift_formula_references_in_region, FormulaError,
+};
 
 const DEFAULT_ROWS: i32 = 20;
 const DEFAULT_COLUMNS: i32 = 8;
 const DEFAULT_BASE: &str = "currency:exalted";
+const MAX_UNDO: usize = 100;
 
 const BORDER_TOP: u8 = 1;
 const BORDER_RIGHT: u8 = 2;
@@ -73,12 +78,111 @@ pub struct PriceSheet {
     decimals: i32,
     rates_valid: bool,
     rates: BTreeMap<String, Quote>,
+    undo: Vec<SheetSnapshot>,
+    redo: Vec<SheetSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+struct SheetSnapshot {
+    rows: i32,
+    columns: i32,
+    sheet: Value,
 }
 
 impl Default for PriceSheet {
     fn default() -> Self {
         Self::new()
     }
+}
+
+struct Moved {
+    input: Option<Input>,
+    border: u8,
+    background: Option<String>,
+    foreground: Option<String>,
+    base: Option<String>,
+}
+
+fn valid_span(min: i32, max: i32, count: i32) -> bool {
+    min >= 0 && max >= min && max < count
+}
+
+fn keep_formula(raw: &str, shift: impl Fn(&str) -> String) -> String {
+    let (prefix, body) = raw
+        .strip_prefix('=')
+        .map(|body| ("=", body))
+        .unwrap_or(("", raw));
+    let shifted = shift(body);
+    if shifted.is_empty() {
+        raw.to_string()
+    } else {
+        format!("{prefix}{shifted}")
+    }
+}
+
+fn shift_row_insert<T: Clone>(map: &BTreeMap<(i32, i32), T>, at: i32) -> BTreeMap<(i32, i32), T> {
+    map.iter()
+        .map(|(&(row, col), value)| {
+            let row = if row >= at { row + 1 } else { row };
+            ((row, col), value.clone())
+        })
+        .collect()
+}
+
+fn shift_column_insert<T: Clone>(
+    map: &BTreeMap<(i32, i32), T>,
+    at: i32,
+) -> BTreeMap<(i32, i32), T> {
+    map.iter()
+        .map(|(&(row, col), value)| {
+            let col = if col >= at { col + 1 } else { col };
+            ((row, col), value.clone())
+        })
+        .collect()
+}
+
+fn shift_row_delete<T: Clone>(
+    map: &BTreeMap<(i32, i32), T>,
+    min: i32,
+    max: i32,
+    count: i32,
+) -> BTreeMap<(i32, i32), T> {
+    map.iter()
+        .filter_map(|(&(row, col), value)| {
+            if row >= min && row <= max {
+                return None;
+            }
+            let row = if row > max { row - count } else { row };
+            Some(((row, col), value.clone()))
+        })
+        .collect()
+}
+
+fn shift_column_delete<T: Clone>(
+    map: &BTreeMap<(i32, i32), T>,
+    min: i32,
+    max: i32,
+    count: i32,
+) -> BTreeMap<(i32, i32), T> {
+    map.iter()
+        .filter_map(|(&(row, col), value)| {
+            if col >= min && col <= max {
+                return None;
+            }
+            let col = if col > max { col - count } else { col };
+            Some(((row, col), value.clone()))
+        })
+        .collect()
+}
+
+fn clear_rect<T>(
+    map: &mut BTreeMap<(i32, i32), T>,
+    min_row: i32,
+    min_col: i32,
+    max_row: i32,
+    max_col: i32,
+) {
+    map.retain(|&(row, col), _| row < min_row || row > max_row || col < min_col || col > max_col);
 }
 
 impl PriceSheet {
@@ -95,6 +199,8 @@ impl PriceSheet {
             decimals: 4,
             rates_valid: false,
             rates: BTreeMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -517,6 +623,330 @@ impl PriceSheet {
             }
             if let Some(bases) = document.get("cellBaseCurrencies").and_then(Value::as_array) {
                 self.load_bases(bases);
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo.push(self.capture());
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self) {
+        let Some(snapshot) = self.undo.pop() else {
+            return;
+        };
+        self.redo.push(self.capture());
+        if self.redo.len() > MAX_UNDO {
+            self.redo.remove(0);
+        }
+        self.restore(snapshot);
+    }
+
+    pub fn redo(&mut self) {
+        let Some(snapshot) = self.redo.pop() else {
+            return;
+        };
+        self.undo.push(self.capture());
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        self.restore(snapshot);
+    }
+
+    pub fn insert_row(&mut self, mut at: i32) -> bool {
+        if at < 0 {
+            return false;
+        }
+        if at > self.rows {
+            at = self.rows;
+        }
+        self.rows += 1;
+        self.rewrite_formulas(|body| shift_formula_references_at_or_after(body, at, -1, 1, 0));
+        self.cells = shift_row_insert(&self.cells, at);
+        self.borders = shift_row_insert(&self.borders, at);
+        self.background = shift_row_insert(&self.background, at);
+        self.foreground = shift_row_insert(&self.foreground, at);
+        self.bases = shift_row_insert(&self.bases, at);
+        true
+    }
+
+    pub fn insert_column(&mut self, mut at: i32) -> bool {
+        if at < 0 {
+            return false;
+        }
+        if at > self.columns {
+            at = self.columns;
+        }
+        self.columns += 1;
+        self.rewrite_formulas(|body| shift_formula_references_at_or_after(body, -1, at, 0, 1));
+        self.cells = shift_column_insert(&self.cells, at);
+        self.borders = shift_column_insert(&self.borders, at);
+        self.background = shift_column_insert(&self.background, at);
+        self.foreground = shift_column_insert(&self.foreground, at);
+        self.bases = shift_column_insert(&self.bases, at);
+        true
+    }
+
+    pub fn delete_rows(&mut self, min_row: i32, max_row: i32) -> bool {
+        if !valid_span(min_row, max_row, self.rows) {
+            return false;
+        }
+        let count = max_row - min_row + 1;
+        if self.rows <= count {
+            return false;
+        }
+        self.rewrite_formulas(|body| {
+            shift_formula_references_for_row_delete(body, min_row, max_row)
+        });
+        self.rows -= count;
+        self.cells = shift_row_delete(&self.cells, min_row, max_row, count);
+        self.borders = shift_row_delete(&self.borders, min_row, max_row, count);
+        self.background = shift_row_delete(&self.background, min_row, max_row, count);
+        self.foreground = shift_row_delete(&self.foreground, min_row, max_row, count);
+        self.bases = shift_row_delete(&self.bases, min_row, max_row, count);
+        true
+    }
+
+    pub fn delete_columns(&mut self, min_col: i32, max_col: i32) -> bool {
+        if !valid_span(min_col, max_col, self.columns) {
+            return false;
+        }
+        let count = max_col - min_col + 1;
+        if self.columns <= count {
+            return false;
+        }
+        self.rewrite_formulas(|body| {
+            shift_formula_references_for_column_delete(body, min_col, max_col)
+        });
+        self.columns -= count;
+        self.cells = shift_column_delete(&self.cells, min_col, max_col, count);
+        self.borders = shift_column_delete(&self.borders, min_col, max_col, count);
+        self.background = shift_column_delete(&self.background, min_col, max_col, count);
+        self.foreground = shift_column_delete(&self.foreground, min_col, max_col, count);
+        self.bases = shift_column_delete(&self.bases, min_col, max_col, count);
+        true
+    }
+
+    pub fn move_cells(
+        &mut self,
+        src_min_row: i32,
+        src_min_col: i32,
+        src_max_row: i32,
+        src_max_col: i32,
+        dst_min_row: i32,
+        dst_min_col: i32,
+    ) -> bool {
+        if !valid_span(src_min_row, src_max_row, self.rows)
+            || !valid_span(src_min_col, src_max_col, self.columns)
+            || dst_min_row < 0
+            || dst_min_col < 0
+        {
+            return false;
+        }
+        let Some(block_rows) = src_max_row
+            .checked_sub(src_min_row)
+            .and_then(|span| span.checked_add(1))
+        else {
+            return false;
+        };
+        let Some(block_cols) = src_max_col
+            .checked_sub(src_min_col)
+            .and_then(|span| span.checked_add(1))
+        else {
+            return false;
+        };
+        let Some(dst_max_row) = dst_min_row.checked_add(block_rows - 1) else {
+            return false;
+        };
+        let Some(dst_max_col) = dst_min_col.checked_add(block_cols - 1) else {
+            return false;
+        };
+        let delta_row = dst_min_row - src_min_row;
+        let delta_col = dst_min_col - src_min_col;
+        if delta_row == 0 && delta_col == 0 {
+            return false;
+        }
+        self.rows = self.rows.max(dst_max_row + 1);
+        self.columns = self.columns.max(dst_max_col + 1);
+        let mut cells = self.cells.clone();
+        for cell in cells.values_mut() {
+            if cell.kind == CellKind::Formula {
+                cell.raw = keep_formula(&cell.raw, |body| {
+                    shift_formula_references_in_region(
+                        body,
+                        src_min_row,
+                        src_min_col,
+                        src_max_row,
+                        src_max_col,
+                        delta_row,
+                        delta_col,
+                    )
+                });
+            }
+        }
+        let mut moved = BTreeMap::new();
+        for row in src_min_row..=src_max_row {
+            for col in src_min_col..=src_max_col {
+                let dst_row = row + delta_row;
+                let dst_col = col + delta_col;
+                moved.insert(
+                    (dst_row, dst_col),
+                    Moved {
+                        input: cells
+                            .get(&(row, col))
+                            .cloned()
+                            .filter(|cell| cell.kind != CellKind::Empty),
+                        border: self.borders.get(&(row, col)).copied().unwrap_or(0),
+                        background: self.background.get(&(row, col)).cloned(),
+                        foreground: self.foreground.get(&(row, col)).cloned(),
+                        base: self
+                            .bases
+                            .get(&(row, col))
+                            .cloned()
+                            .filter(|id| !id.is_empty()),
+                    },
+                );
+            }
+        }
+        clear_rect(
+            &mut cells,
+            src_min_row,
+            src_min_col,
+            src_max_row,
+            src_max_col,
+        );
+        clear_rect(
+            &mut cells,
+            dst_min_row,
+            dst_min_col,
+            dst_max_row,
+            dst_max_col,
+        );
+        clear_rect(
+            &mut self.borders,
+            src_min_row,
+            src_min_col,
+            src_max_row,
+            src_max_col,
+        );
+        clear_rect(
+            &mut self.borders,
+            dst_min_row,
+            dst_min_col,
+            dst_max_row,
+            dst_max_col,
+        );
+        clear_rect(
+            &mut self.background,
+            src_min_row,
+            src_min_col,
+            src_max_row,
+            src_max_col,
+        );
+        clear_rect(
+            &mut self.background,
+            dst_min_row,
+            dst_min_col,
+            dst_max_row,
+            dst_max_col,
+        );
+        clear_rect(
+            &mut self.foreground,
+            src_min_row,
+            src_min_col,
+            src_max_row,
+            src_max_col,
+        );
+        clear_rect(
+            &mut self.foreground,
+            dst_min_row,
+            dst_min_col,
+            dst_max_row,
+            dst_max_col,
+        );
+        clear_rect(
+            &mut self.bases,
+            src_min_row,
+            src_min_col,
+            src_max_row,
+            src_max_col,
+        );
+        clear_rect(
+            &mut self.bases,
+            dst_min_row,
+            dst_min_col,
+            dst_max_row,
+            dst_max_col,
+        );
+        for ((row, col), payload) in moved {
+            if let Some(input) = payload.input {
+                cells.insert((row, col), input);
+            }
+            if payload.border != 0 {
+                self.borders.insert((row, col), payload.border);
+            }
+            if let Some(color) = payload.background {
+                self.background.insert((row, col), color);
+            }
+            if let Some(color) = payload.foreground {
+                self.foreground.insert((row, col), color);
+            }
+            if let Some(id) = payload.base {
+                self.bases.insert((row, col), id);
+            }
+        }
+        self.cells = cells;
+        true
+    }
+
+    fn capture(&self) -> SheetSnapshot {
+        SheetSnapshot {
+            rows: self.rows,
+            columns: self.columns,
+            sheet: self.to_json(),
+        }
+    }
+
+    fn restore(&mut self, snapshot: SheetSnapshot) {
+        self.rows = snapshot.rows;
+        self.columns = snapshot.columns;
+        self.from_json(&snapshot.sheet);
+        self.rows = snapshot.rows;
+        self.columns = snapshot.columns;
+        self.prune_outside();
+    }
+
+    fn prune_outside(&mut self) {
+        let rows = self.rows;
+        let columns = self.columns;
+        self.cells
+            .retain(|&(row, col), _| row < rows && col < columns);
+        self.borders
+            .retain(|&(row, col), _| row < rows && col < columns);
+        self.background
+            .retain(|&(row, col), _| row < rows && col < columns);
+        self.foreground
+            .retain(|&(row, col), _| row < rows && col < columns);
+        self.bases
+            .retain(|&(row, col), _| row < rows && col < columns);
+    }
+
+    fn rewrite_formulas(&mut self, shift: impl Fn(&str) -> String) {
+        for cell in self.cells.values_mut() {
+            if cell.kind == CellKind::Formula {
+                cell.raw = keep_formula(&cell.raw, &shift);
             }
         }
     }
@@ -948,5 +1378,71 @@ mod tests {
         assert_eq!(numbered.view(0, 0).edit, "Old");
         let stored = numbered.to_json();
         assert_eq!(stored[0]["currencyId"], "currency:12");
+    }
+
+    #[test]
+    fn price_sheet_moves_rows_and_restores_the_copied_sheet() {
+        let mut sheet = PriceSheet::new();
+        assert!(!sheet.insert_row(-1));
+        assert!(!sheet.delete_rows(0, 19));
+        assert!(sheet.edit(0, 0, "5"));
+        assert!(sheet.edit(1, 0, "=A1"));
+        sheet.set_color(0, 0, Some("#112233"), None);
+        assert!(sheet.apply_border(0, 0, 0, 0, BorderPreset::Outside));
+        assert!(sheet.edit(0, 2, "=A1"));
+        sheet.push_undo();
+        assert!(sheet.insert_row(0));
+        assert_eq!(sheet.rows(), 21);
+        assert_eq!(sheet.view(0, 0).display, "");
+        assert_eq!(sheet.view(1, 0).display, "5");
+        assert_eq!(sheet.view(2, 0).display, "5");
+        assert_eq!(sheet.view(2, 0).edit, "=A2");
+        sheet.undo();
+        assert_eq!(sheet.rows(), 20);
+        assert_eq!(sheet.view(0, 0).display, "5");
+        assert_eq!(sheet.view(1, 0).edit, "=A1");
+        sheet.redo();
+        assert_eq!(sheet.view(2, 0).edit, "=A2");
+        sheet.undo();
+
+        sheet.push_undo();
+        assert!(sheet.delete_rows(0, 0));
+        assert_eq!(sheet.rows(), 19);
+        assert_eq!(sheet.view(0, 0).display, "#REF!");
+        sheet.undo();
+
+        sheet.push_undo();
+        assert!(sheet.insert_column(0));
+        assert_eq!(sheet.columns(), 9);
+        assert_eq!(sheet.view(0, 1).display, "5");
+        assert_eq!(sheet.view(1, 1).edit, "=B1");
+        sheet.undo();
+
+        sheet.push_undo();
+        assert!(!sheet.move_cells(0, 0, 0, 0, 0, 0));
+        assert!(sheet.move_cells(0, 0, 0, 0, 2, 0));
+        assert_eq!(sheet.view(0, 0).display, "");
+        assert_eq!(sheet.border(0, 0), 0);
+        assert_eq!(sheet.view(2, 0).display, "5");
+        assert_eq!(sheet.border(2, 0), 1 | 2 | 4 | 8);
+        assert_eq!(sheet.view(1, 0).edit, "=A3");
+        assert_eq!(sheet.view(0, 2).edit, "=A3");
+        assert_eq!(sheet.view(0, 2).display, "5");
+        sheet.undo();
+        assert_eq!(sheet.view(0, 0).display, "5");
+        assert_eq!(sheet.view(1, 0).edit, "=A1");
+
+        let mut depth = PriceSheet::new();
+        for step in 0..101 {
+            depth.push_undo();
+            assert!(depth.edit(0, 0, &step.to_string()));
+        }
+        for _ in 0..100 {
+            depth.undo();
+        }
+        assert_eq!(depth.view(0, 0).edit, "0");
+        assert!(!depth.can_undo());
+        depth.redo();
+        assert_eq!(depth.view(0, 0).edit, "1");
     }
 }
