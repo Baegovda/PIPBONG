@@ -1,0 +1,9 @@
+[package]
+name = "pipbong-policy"
+version = "0.1.0"
+edition = "2021"
+description = "PIPBONG session-run policy ported from SessionRunPolicy"
+license = "LicenseRef-proprietary"
+publish = false
+
+[dependencies]

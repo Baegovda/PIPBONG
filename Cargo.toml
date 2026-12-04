@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pipbong-policy",
+    "crates/pipbong-model",
+    "crates/pipbong-engine",
+    "crates/pipbong-vision",
+]

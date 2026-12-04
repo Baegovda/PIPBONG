@@ -1,0 +1,8 @@
+[package]
+name = "pipbong-vision"
+version = "0.1.0"
+edition = "2021"
+description = "Template matching with the same OpenCV scores and top-left selection as PIPBONG"
+
+[dependencies]
+opencv = "=0.92.3"
