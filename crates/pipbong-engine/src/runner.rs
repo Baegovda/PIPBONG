@@ -2164,6 +2164,111 @@ mod tests {
     }
 
     #[test]
+    fn side_modifiers_the_user_holds_are_not_tapped_or_released() {
+        fn snapshot(side: i64) -> ModifierDown {
+            ModifierDown {
+                shift: matches!(side, 0x10 | 0xA0 | 0xA1),
+                ctrl: matches!(side, 0x11 | 0xA2 | 0xA3),
+                alt: matches!(side, 0x12 | 0xA4 | 0xA5),
+            }
+        }
+        fn generic(side: i64) -> i64 {
+            if matches!(side, 0xA0 | 0xA1) {
+                0x10
+            } else if matches!(side, 0xA2 | 0xA3) {
+                0x11
+            } else {
+                0x12
+            }
+        }
+        for side in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            let mut script = Script {
+                held_keys: HashSet::from([side]),
+                ..Script::default()
+            };
+            let mut ctx = RunContext::default();
+            ctx.begin_input_session(snapshot(side));
+            let result = run(
+                &Workflow {
+                    blocks: vec![Block::KeyPress(key_press(generic(side)))],
+                    loop_regions: Vec::new(),
+                },
+                &mut ctx,
+                &mut script,
+            );
+            assert!(result.success);
+            assert!(
+                ctx.keyboard_inputs.is_empty(),
+                "tap does not disturb a held side modifier {side}"
+            );
+            let mut down = key_press(i64::from(b'A'));
+            down.action = "Down".into();
+            let result = run(
+                &Workflow {
+                    blocks: vec![Block::KeyPress(down)],
+                    loop_regions: Vec::new(),
+                },
+                &mut ctx,
+                &mut script,
+            );
+            assert!(result.success);
+            ctx.synthetic_keys.insert(side);
+            ctx.note_tracked_key(side, true);
+            ctx.end_input_session();
+            assert_eq!(ctx.keyboard_inputs.len(), 2, "side {side}");
+            assert!(ctx.keyboard_inputs.last().unwrap().key_up);
+            assert!(!ctx.synthetic_keys.contains(&i64::from(b'A')));
+            assert!(!ctx.synthetic_keys.contains(&side));
+        }
+
+        let mut script = Script::default();
+        let mut ctx = RunContext::default();
+        ctx.begin_input_session(ModifierDown::default());
+        let mut down = key_press(0xA0);
+        down.action = "Down".into();
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::KeyPress(down)],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut script,
+        );
+        assert!(result.success);
+        ctx.release_tracked_input();
+        assert_eq!(ctx.keyboard_inputs.len(), 2);
+        assert!(!ctx.keyboard_inputs[0].key_up);
+        assert!(ctx.keyboard_inputs[1].key_up);
+        ctx.release_tracked_input();
+        ctx.end_input_session();
+        assert_eq!(
+            ctx.keyboard_inputs.len(),
+            2,
+            "a second release adds nothing"
+        );
+
+        let mut script = Script {
+            held_keys: HashSet::from([0xA0]),
+            ..Script::default()
+        };
+        let mut ctx = RunContext::default();
+        let mut tap = key_press(i64::from(b'A'));
+        tap.shift_action = "Tap".into();
+        let result = run(
+            &Workflow {
+                blocks: vec![Block::KeyPress(tap)],
+                loop_regions: Vec::new(),
+            },
+            &mut ctx,
+            &mut script,
+        );
+        assert!(result.success);
+        assert_eq!(ctx.keyboard_inputs.len(), 2);
+        assert!(!ctx.keyboard_inputs[0].key_up);
+        assert!(ctx.keyboard_inputs[1].key_up);
+    }
+
+    #[test]
     fn tracked_input_suppresses_user_interrupt_for_300ms() {
         let mut ctx = RunContext::default();
         ctx.now_ms = 1_000;

@@ -731,8 +731,17 @@ fn click_screen_point(
         .unwrap_or((message_x, message_y))
 }
 
+fn family_key_down<P: Platform>(platform: &mut P, ctx: &mut RunContext, keys: &[i64]) -> bool {
+    keys.iter()
+        .any(|key| platform.key_physically_down(*key, ctx))
+}
+
 fn effective_modifiers<P: Platform>(ctx: &mut RunContext, platform: &mut P) -> ModifierDown {
-    let user = platform.modifiers_physically_down(ctx);
+    let mut user = platform.modifiers_physically_down(ctx);
+    // A left or right side key counts as that modifier, matching the physical snapshot.
+    user.shift |= family_key_down(platform, ctx, &[VK_SHIFT, 0xA0, 0xA1]);
+    user.ctrl |= family_key_down(platform, ctx, &[VK_CONTROL, 0xA2, 0xA3]);
+    user.alt |= family_key_down(platform, ctx, &[VK_MENU, 0xA4, 0xA5]);
     ModifierDown {
         ctrl: user.ctrl || ctx.pipbong_ctrl,
         alt: user.alt || ctx.pipbong_alt,
