@@ -156,6 +156,7 @@ dependencies = [
  "pipbong-model",
  "pipbong-policy",
  "pipbong-vision",
+ "serde_json",
 ]
 
 [[package]]

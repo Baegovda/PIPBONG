@@ -7,3 +7,4 @@ edition = "2021"
 pipbong-model = { path = "../pipbong-model" }
 pipbong-policy = { path = "../pipbong-policy" }
 pipbong-vision = { path = "../pipbong-vision" }
+serde_json = "1"
