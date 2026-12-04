@@ -5,9 +5,11 @@
 //! source and archive names, so dropping the controller does not stop a seal
 //! that already started.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -112,11 +114,13 @@ struct Inflight {
 pub struct ProfilePackageController {
     packer: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     pump: Arc<dyn Fn() + Send + Sync>,
+    local_pump: Option<Rc<dyn Fn()>>,
     pending: BTreeMap<String, String>,
     inflight: Option<Inflight>,
     pause: i32,
     busy: bool,
     last_result: bool,
+    alive: Rc<Cell<bool>>,
 }
 
 impl ProfilePackageController {
@@ -127,12 +131,34 @@ impl ProfilePackageController {
         Self {
             packer: Arc::new(packer),
             pump: Arc::new(|| {}),
+            local_pump: None,
             pending: BTreeMap::new(),
             inflight: None,
             pause: 0,
             busy: false,
             last_result: true,
+            alive: Rc::new(Cell::new(true)),
         }
+    }
+
+    pub fn set_local_pump(&mut self, pump: Option<Rc<dyn Fn()>>) {
+        self.local_pump = pump;
+    }
+
+    pub fn lifetime_flag(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.alive)
+    }
+
+    pub fn retire(&self) {
+        self.alive.set(false);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn poll(&mut self) {
+        self.dispatch(false);
     }
 
     pub fn set_pump<F>(&mut self, pump: F)
@@ -178,15 +204,21 @@ impl ProfilePackageController {
     }
 
     fn wait_current(&mut self, timeout: Duration) -> bool {
+        if !self.alive.get() {
+            return false;
+        }
         if !self.busy {
             return true;
         }
         let pump = Arc::clone(&self.pump);
         let started = Instant::now();
         loop {
+            if !self.alive.get() {
+                return false;
+            }
             if self.inflight.is_none() {
                 self.busy = false;
-                return true;
+                return self.alive.get();
             }
             let left = timeout.saturating_sub(started.elapsed());
             let slice = if left.is_zero() {
@@ -201,14 +233,21 @@ impl ProfilePackageController {
             match status {
                 Some(Ok(ok)) => {
                     self.finish_job(ok);
-                    return true;
+                    return self.alive.get();
                 }
                 Some(Err(RecvTimeoutError::Disconnected)) => {
                     self.finish_job(false);
-                    return true;
+                    return self.alive.get();
                 }
                 Some(Err(RecvTimeoutError::Timeout)) | None => {
                     pump();
+                    let local = self.local_pump.clone();
+                    if let Some(local) = local {
+                        local();
+                    }
+                    if !self.alive.get() {
+                        return false;
+                    }
                     if started.elapsed() >= timeout {
                         return !self.busy;
                     }
@@ -218,17 +257,29 @@ impl ProfilePackageController {
     }
 
     pub fn pause_and_wait(&mut self) -> bool {
+        if !self.alive.get() {
+            return false;
+        }
         self.pause += 1;
         if self.wait_current(Duration::from_secs(130)) {
             return true;
+        }
+        if !self.alive.get() {
+            return false;
         }
         self.pause -= 1;
         false
     }
 
     pub fn resume(&mut self) {
+        if !self.alive.get() {
+            return;
+        }
         if self.pause > 0 {
             self.pause -= 1;
+        }
+        if self.pause == 0 {
+            self.dispatch(false);
         }
     }
 
@@ -245,16 +296,24 @@ impl ProfilePackageController {
         while !self.pending.is_empty() {
             self.dispatch(true);
             if !self.wait_current(Duration::from_secs(130)) {
-                ok = false;
-                break;
+                if self.alive.get() {
+                    self.resume();
+                }
+                return false;
             }
             ok = self.last_result && ok;
+        }
+        if !self.alive.get() {
+            return false;
         }
         self.resume();
         ok
     }
 
     pub fn wait_for_idle(&mut self, timeout: Duration) -> bool {
+        if !self.alive.get() {
+            return false;
+        }
         let started = Instant::now();
         self.pause += 1;
         let mut ok = true;
@@ -272,13 +331,18 @@ impl ProfilePackageController {
                 }
             };
             if !self.wait_current(slice) {
-                ok = false;
-                break;
+                if self.alive.get() {
+                    self.resume();
+                }
+                return false;
             }
             if started.elapsed() >= timeout && (self.busy || !self.pending.is_empty()) {
                 ok = false;
                 break;
             }
+        }
+        if !self.alive.get() {
+            return false;
         }
         self.resume();
         ok
