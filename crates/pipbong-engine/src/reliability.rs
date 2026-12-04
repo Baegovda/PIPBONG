@@ -209,29 +209,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn cell_address(reference: &str) -> Option<(i32, i32)> {
-    let mut letters = 0usize;
-    for byte in reference.bytes() {
-        if byte.is_ascii_alphabetic() {
-            letters += 1;
-        } else {
-            break;
-        }
-    }
-    if letters == 0 || letters == reference.len() {
-        return None;
-    }
-    let row_number: i32 = reference[letters..].parse().ok()?;
-    if row_number <= 0 {
-        return None;
-    }
-    let mut column = 0i32;
-    for byte in reference[..letters].bytes() {
-        column = column * 26 + (byte.to_ascii_uppercase() - b'A') as i32 + 1;
-    }
-    Some((row_number - 1, column - 1))
-}
-
 pub fn history_directory(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     PathBuf::from(format!("{text}.history"))
@@ -472,6 +449,261 @@ fn days_from_civil(mut year: i32, month: u32, day: u32) -> i64 {
     era as i64 * 146097 + day_of_era as i64 - 719468
 }
 
+/// `A1` is row 0, column 0. Only a trimmed uppercase letter run plus a positive row number counts.
+pub fn cell_address(reference: &str) -> Option<(i32, i32)> {
+    let text = reference.trim().to_ascii_uppercase();
+    let bytes = text.as_bytes();
+    let mut split = 0;
+    while split < bytes.len() && bytes[split].is_ascii_uppercase() {
+        split += 1;
+    }
+    if split == 0 || split == bytes.len() {
+        return None;
+    }
+    let digits = &text[split..];
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let row_number: i32 = digits.parse().ok()?;
+    if row_number <= 0 {
+        return None;
+    }
+    let mut column: i32 = 0;
+    for byte in text[..split].bytes() {
+        column = column
+            .checked_mul(26)?
+            .checked_add(i32::from(byte - b'A') + 1)?;
+    }
+    Some((row_number - 1, column - 1))
+}
+
+/// Column 0 is `A`, column 26 is `AA`. A negative row or column is blank.
+pub fn cell_reference(row: i32, col: i32) -> String {
+    if row < 0 || col < 0 {
+        return String::new();
+    }
+    let mut column_number = i64::from(col) + 1;
+    let mut letters = Vec::new();
+    while column_number > 0 {
+        let remainder = ((column_number - 1) % 26) as u8;
+        letters.push(b'A' + remainder);
+        column_number = (column_number - 1) / 26;
+    }
+    letters.reverse();
+    let mut name = String::from_utf8(letters).unwrap_or_default();
+    name.push_str(&(row + 1).to_string());
+    name
+}
+
+pub fn format_cell_range(min_row: i32, min_col: i32, max_row: i32, max_col: i32) -> String {
+    if min_row < 0 || min_col < 0 || max_row < min_row || max_col < min_col {
+        return String::new();
+    }
+    let top_left = cell_reference(min_row, min_col);
+    if min_row == max_row && min_col == max_col {
+        return top_left;
+    }
+    format!("{top_left}:{}", cell_reference(max_row, max_col))
+}
+
+/// Uppercase cell names in first-seen order. A repeated name is kept once.
+pub fn collect_cell_references(expression: &str) -> Vec<(i32, i32)> {
+    let upper = expression.to_ascii_uppercase();
+    let mut seen = Vec::new();
+    let mut references = Vec::new();
+    for span in formula_spans(&upper) {
+        let name = &upper[span.start..span.end];
+        if seen.iter().any(|kept: &&str| *kept == name) {
+            continue;
+        }
+        seen.push(name);
+        references.push((span.row, span.col));
+    }
+    references
+}
+
+pub fn shift_formula_references(formula: &str, delta_row: i32, delta_col: i32) -> String {
+    if delta_row == 0 && delta_col == 0 {
+        return formula.to_string();
+    }
+    rewrite_formula(formula, |row, col| {
+        Some((
+            row.checked_add(delta_row).unwrap_or(i32::MIN),
+            col.checked_add(delta_col).unwrap_or(i32::MIN),
+        ))
+    })
+}
+
+pub fn shift_formula_references_at_or_after(
+    formula: &str,
+    min_row: i32,
+    min_col: i32,
+    delta_row: i32,
+    delta_col: i32,
+) -> String {
+    if delta_row == 0 && delta_col == 0 {
+        return formula.to_string();
+    }
+    rewrite_formula(formula, |mut row, mut col| {
+        if min_row >= 0 && row >= min_row {
+            row = row.checked_add(delta_row).unwrap_or(i32::MIN);
+        }
+        if min_col >= 0 && col >= min_col {
+            col = col.checked_add(delta_col).unwrap_or(i32::MIN);
+        }
+        Some((row, col))
+    })
+}
+
+pub fn shift_formula_references_in_region(
+    formula: &str,
+    region_min_row: i32,
+    region_min_col: i32,
+    region_max_row: i32,
+    region_max_col: i32,
+    delta_row: i32,
+    delta_col: i32,
+) -> String {
+    if delta_row == 0 && delta_col == 0 {
+        return formula.to_string();
+    }
+    rewrite_formula(formula, |row, col| {
+        if row < region_min_row
+            || row > region_max_row
+            || col < region_min_col
+            || col > region_max_col
+        {
+            return Some((row, col));
+        }
+        Some((
+            row.checked_add(delta_row).unwrap_or(i32::MIN),
+            col.checked_add(delta_col).unwrap_or(i32::MIN),
+        ))
+    })
+}
+
+pub fn shift_formula_references_for_row_delete(
+    formula: &str,
+    delete_min_row: i32,
+    delete_max_row: i32,
+) -> String {
+    if delete_min_row > delete_max_row {
+        return formula.to_string();
+    }
+    let delete_count = delete_max_row - delete_min_row + 1;
+    rewrite_formula(formula, |row, col| {
+        if row >= delete_min_row && row <= delete_max_row {
+            return None;
+        }
+        if row > delete_max_row {
+            return Some((row.checked_sub(delete_count).unwrap_or(i32::MIN), col));
+        }
+        Some((row, col))
+    })
+}
+
+pub fn shift_formula_references_for_column_delete(
+    formula: &str,
+    delete_min_col: i32,
+    delete_max_col: i32,
+) -> String {
+    if delete_min_col > delete_max_col {
+        return formula.to_string();
+    }
+    let delete_count = delete_max_col - delete_min_col + 1;
+    rewrite_formula(formula, |row, col| {
+        if col >= delete_min_col && col <= delete_max_col {
+            return None;
+        }
+        if col > delete_max_col {
+            return Some((row, col.checked_sub(delete_count).unwrap_or(i32::MIN)));
+        }
+        Some((row, col))
+    })
+}
+
+struct FormulaSpan {
+    start: usize,
+    end: usize,
+    row: i32,
+    col: i32,
+}
+
+fn is_formula_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn formula_boundary(bytes: &[u8], index: usize) -> bool {
+    let left = index > 0 && is_formula_word(bytes[index - 1]);
+    let right = index < bytes.len() && is_formula_word(bytes[index]);
+    left != right
+}
+
+fn formula_spans(formula: &str) -> Vec<FormulaSpan> {
+    let bytes = formula.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !formula_boundary(bytes, index) || !bytes[index].is_ascii_uppercase() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut end = index;
+        while end < bytes.len() && bytes[end].is_ascii_uppercase() {
+            end += 1;
+        }
+        let letters_end = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == letters_end || !formula_boundary(bytes, end) {
+            index += 1;
+            continue;
+        }
+        let token = &formula[start..end];
+        if let Some((row, col)) = cell_address(token) {
+            spans.push(FormulaSpan {
+                start,
+                end,
+                row,
+                col,
+            });
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    spans
+}
+
+/// `None` from the mapper is a broken reference. A shifted name above the sheet clears the formula.
+fn rewrite_formula(formula: &str, shift: impl Fn(i32, i32) -> Option<(i32, i32)>) -> String {
+    let spans = formula_spans(formula);
+    let mut pieces: Vec<(usize, usize, String)> = Vec::new();
+    for span in spans {
+        let replacement = match shift(span.row, span.col) {
+            None => "#REF!".to_string(),
+            Some((row, col)) => {
+                if row < 0 || col < 0 {
+                    return String::new();
+                }
+                let name = cell_reference(row, col);
+                if name.is_empty() {
+                    return String::new();
+                }
+                name
+            }
+        };
+        pieces.push((span.start, span.end, replacement));
+    }
+    let mut result = formula.to_string();
+    for (start, end, text) in pieces.into_iter().rev() {
+        result.replace_range(start..end, &text);
+    }
+    result
+}
+
 fn civil_from_days(day_index: i64) -> (i32, u32, u32) {
     let z = day_index + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -657,5 +889,74 @@ mod tests {
             "history failure preserves current file",
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formula_references_follow_copies_inserts_and_deletes() {
+        expect(
+            cell_address(" a01 ") == Some((0, 0)),
+            "leading zero is row one",
+        );
+        expect(cell_address("AA1") == Some((0, 26)), "column AA");
+        expect(cell_address("A0").is_none(), "row zero is not a cell");
+        expect(cell_reference(0, 26) == "AA1", "column 26 prints AA");
+        expect(format_cell_range(0, 0, 0, 0) == "A1", "one cell range");
+        expect(format_cell_range(0, 0, 1, 2) == "A1:C2", "rectangle range");
+        expect(
+            format_cell_range(-1, 0, 0, 0).is_empty(),
+            "bad range is blank",
+        );
+        expect(
+            collect_cell_references("a1+A1+b2") == vec![(0, 0), (1, 1)],
+            "names are unique after uppercasing",
+        );
+        expect(
+            shift_formula_references("=A1+B1", 0, 0) == "=A1+B1",
+            "a zero move keeps the formula",
+        );
+        expect(
+            shift_formula_references("=A1+B1", 1, 1) == "=B2+C2",
+            "a copy shifts every name",
+        );
+        expect(
+            shift_formula_references("=a1+A1", 1, 0) == "=a1+A2",
+            "a lowercase name stays put",
+        );
+        expect(
+            shift_formula_references("=A1", -1, 0).is_empty(),
+            "leaving the sheet clears the formula",
+        );
+        expect(
+            shift_formula_references_at_or_after("=A1+C3", 2, 2, 1, 1) == "=A1+D4",
+            "an insert shifts names at or after that line",
+        );
+        expect(
+            shift_formula_references_in_region("=A1+B2", 0, 0, 0, 0, 1, 1) == "=B2+B2",
+            "only a name inside the copied block moves",
+        );
+        expect(
+            shift_formula_references_in_region("=A1", 0, 0, 0, 0, -1, 0).is_empty(),
+            "a copied name above the sheet clears the formula",
+        );
+        expect(
+            shift_formula_references_for_row_delete("=A1+A2+A3", 1, 1) == "=A1+#REF!+A2",
+            "a deleted row breaks that name and pulls later rows up",
+        );
+        expect(
+            shift_formula_references_for_column_delete("=A1+B1+C1", 1, 1) == "=A1+#REF!+B1",
+            "a deleted column breaks that name and pulls later columns left",
+        );
+        expect(
+            shift_formula_references_for_row_delete("=A1+A3", 0, 1) == "=#REF!+A1",
+            "a cut of two rows pulls the next name back by two",
+        );
+        expect(
+            shift_formula_references_for_row_delete("=A1", 2, 1) == "=A1",
+            "a backwards cut changes nothing",
+        );
+        expect(
+            shift_formula_references("=A1+1", 0, 1) == "=B1+1",
+            "a bare number is not a cell name",
+        );
     }
 }
