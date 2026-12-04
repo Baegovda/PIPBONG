@@ -500,6 +500,10 @@ impl ProjectWorkspace {
         Rc::clone(&self.inner.borrow().project)
     }
 
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
     pub fn path(&self) -> PathBuf {
         self.inner.borrow().path.clone()
     }
