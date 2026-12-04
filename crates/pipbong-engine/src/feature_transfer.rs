@@ -48,6 +48,7 @@ struct Disk {
 
 struct Library {
     entries: Vec<String>,
+    names: HashMap<String, String>,
     next: u64,
 }
 
@@ -58,6 +59,10 @@ struct Shared {
     disk: RefCell<Disk>,
     library: RefCell<Library>,
     next_feature: Cell<u64>,
+    script_model: RefCell<Option<Rc<RefCell<Project>>>>,
+    script_generation: Cell<u64>,
+    script_directory: RefCell<String>,
+    storage_ready: Cell<bool>,
     project_cb: RefCell<Rc<dyn Fn() -> Option<Rc<RefCell<Project>>>>>,
     directory_cb: RefCell<Rc<dyn Fn() -> String>>,
     generation_cb: RefCell<Rc<dyn Fn() -> u64>>,
@@ -124,7 +129,6 @@ impl Disk {
         self.files.contains_key(path)
     }
 
-    #[cfg(test)]
     fn remove_prefix(&mut self, dir: &str) {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
         self.files.retain(|path, _| !path.starts_with(&prefix));
@@ -680,8 +684,26 @@ fn save_library(
     if !shared.disk.borrow_mut().write(&path, &bytes) {
         return None;
     }
-    shared.library.borrow_mut().entries.push(id.clone());
+    {
+        let mut library = shared.library.borrow_mut();
+        library.entries.push(id.clone());
+        library.names.insert(id.clone(), copy.name.clone());
+    }
+    let _ = write_manifest(shared);
     Some((id, missing))
+}
+
+fn write_manifest(shared: &Shared) -> bool {
+    let entries = shared.library.borrow().entries.clone();
+    let mut text = String::from("order\n");
+    for id in &entries {
+        text.push_str(id);
+        text.push('\n');
+    }
+    shared
+        .disk
+        .borrow_mut()
+        .write("/data/featureLibrary/manifest.json", text.as_bytes())
 }
 
 fn load_entry(shared: &Shared, entry: &str) -> Option<Feature> {
@@ -759,6 +781,368 @@ impl FeatureTransfer {
     /// Saves one feature into the library.
     pub fn save_library(&self, feature: &str, profile: &str, name: &str) -> bool {
         self.save_with(feature, profile, name, true)
+    }
+
+    /// Imports without telling the open profile about each row.
+    pub fn import_quiet(&self, entry: &str, profile: &str, index: i32) -> Option<String> {
+        let slot = Rc::new(RefCell::new(String::new()));
+        if self.import_with(entry, profile, index, false, Some(Rc::clone(&slot))) {
+            Some(slot.borrow().clone())
+        } else {
+            None
+        }
+    }
+
+    /// Saves without refreshing the library list for each row.
+    pub fn save_quiet(&self, feature: &str, profile: &str, name: &str) -> bool {
+        self.save_with(feature, profile, name, false)
+    }
+
+    /// Copies without telling the open profile about each row.
+    pub fn copy_quiet(
+        &self,
+        feature: &str,
+        source: &str,
+        target: &str,
+        index: i32,
+    ) -> Option<String> {
+        let slot = Rc::new(RefCell::new(String::new()));
+        if self.copy_with(
+            feature,
+            source,
+            target,
+            index,
+            false,
+            Some(Rc::clone(&slot)),
+        ) {
+            Some(slot.borrow().clone())
+        } else {
+            None
+        }
+    }
+
+    /// Reports whether profile files can be written.
+    pub fn storage_ready(&self) -> bool {
+        self.shared.storage_ready.get()
+    }
+
+    /// Reports whether that profile is in the catalog.
+    pub fn profile_exists(&self, id: &str) -> bool {
+        self.shared.catalog.borrow().profiles.contains_key(id)
+    }
+
+    /// Returns the profile whose project is open.
+    pub fn active_profile(&self) -> String {
+        self.shared.catalog.borrow().active.clone()
+    }
+
+    /// Switches the open profile without replacing its project object.
+    pub fn set_active_profile(&self, id: &str) -> bool {
+        let mut catalog = self.shared.catalog.borrow_mut();
+        if !catalog.profiles.contains_key(id) {
+            return false;
+        }
+        catalog.active = id.to_string();
+        true
+    }
+
+    /// Adds an empty profile. The first added id is `p1` when one profile already exists.
+    pub fn add_profile(&self) -> String {
+        let id = {
+            let catalog = self.shared.catalog.borrow();
+            format!("p{}", catalog.profiles.len())
+        };
+        let directory = format!("/data/profiles/{id}");
+        self.shared.catalog.borrow_mut().profiles.insert(
+            id.clone(),
+            Profile {
+                directory: directory.clone(),
+            },
+        );
+        let _ = self
+            .shared
+            .disk
+            .borrow_mut()
+            .write(&format!("{directory}/project.json"), b"P1\n");
+        id
+    }
+
+    /// Replaces the open project with named features `f1`, `f2`, ...
+    pub fn reset_features(&self, names: &[&str]) {
+        let features = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| Feature {
+                id: format!("f{}", index + 1),
+                name: (*name).to_string(),
+                repeat: 1,
+                group: String::new(),
+                templates: Vec::new(),
+            })
+            .collect();
+        self.shared.next_feature.set(names.len() as u64);
+        let project = Rc::new(RefCell::new(Project {
+            groups: Vec::new(),
+            features,
+        }));
+        let bytes = encode(&project.borrow());
+        *self.shared.script_model.borrow_mut() = Some(project);
+        let path = self.project_path(&self.active_profile());
+        if !path.is_empty() {
+            let _ = self.shared.disk.borrow_mut().write(&path, &bytes);
+        }
+    }
+
+    /// Returns the address of the open project object.
+    pub fn model_addr(&self) -> usize {
+        self.shared
+            .call_project()
+            .map(|model| Rc::as_ptr(&model) as usize)
+            .unwrap_or(0)
+    }
+
+    /// Returns one open-project feature id and name.
+    pub fn active_feature_at(&self, index: usize) -> Option<(String, String)> {
+        let model = self.shared.call_project()?;
+        let project = model.borrow();
+        project
+            .features
+            .get(index)
+            .map(|feature| (feature.id.clone(), feature.name.clone()))
+    }
+
+    /// Counts features in the open project.
+    pub fn active_feature_count(&self) -> usize {
+        self.shared
+            .call_project()
+            .map(|model| model.borrow().features.len())
+            .unwrap_or(0)
+    }
+
+    /// Looks up a feature name in the open profile, or in another profile file.
+    pub fn feature_name(&self, profile: &str, id: &str) -> Option<String> {
+        if profile == self.active_profile() {
+            let model = self.shared.call_project()?;
+            return model
+                .borrow()
+                .features
+                .iter()
+                .find(|feature| feature.id == id)
+                .map(|feature| feature.name.clone());
+        }
+        let path = self.project_path(profile);
+        let bytes = self.shared.disk.borrow().read(&path);
+        decode(&bytes)?
+            .features
+            .into_iter()
+            .find(|feature| feature.id == id)
+            .map(|feature| feature.name)
+    }
+
+    /// Returns the project file path for a profile.
+    pub fn project_path(&self, profile: &str) -> String {
+        self.shared
+            .catalog
+            .borrow()
+            .profiles
+            .get(profile)
+            .map(|profile| format!("{}/project.json", profile.directory))
+            .unwrap_or_default()
+    }
+
+    /// Reads one scripted file.
+    pub fn project_bytes(&self, path: &str) -> Vec<u8> {
+        self.shared.disk.borrow().read(path)
+    }
+
+    /// Makes the next write of this path fail.
+    pub fn lock_path(&self, path: &str) {
+        self.shared
+            .disk
+            .borrow_mut()
+            .locked
+            .insert(path.to_string());
+    }
+
+    /// Allows writes to this path again.
+    pub fn unlock_path(&self, path: &str) {
+        self.shared.disk.borrow_mut().locked.remove(path);
+    }
+
+    /// Counts features stored in a profile file.
+    pub fn stored_feature_count(&self, profile: &str) -> usize {
+        self.stored_feature_ids(profile).len()
+    }
+
+    /// Returns feature ids stored in a profile file.
+    pub fn stored_feature_ids(&self, profile: &str) -> Vec<String> {
+        let path = self.project_path(profile);
+        let bytes = self.shared.disk.borrow().read(&path);
+        decode(&bytes)
+            .map(|project| {
+                project
+                    .features
+                    .into_iter()
+                    .map(|feature| feature.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns library entry ids in saved order.
+    pub fn library_ids(&self) -> Vec<String> {
+        self.shared.library.borrow().entries.clone()
+    }
+
+    /// Returns the saved display name of a library entry.
+    pub fn library_name(&self, id: &str) -> String {
+        self.shared
+            .library
+            .borrow()
+            .names
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Writes a new library order only after the manifest write succeeds.
+    pub fn reorder_library(&self, order: &[String]) -> bool {
+        let mut text = String::from("order\n");
+        for id in order {
+            text.push_str(id);
+            text.push('\n');
+        }
+        if !self
+            .shared
+            .disk
+            .borrow_mut()
+            .write("/data/featureLibrary/manifest.json", text.as_bytes())
+        {
+            return false;
+        }
+        self.shared.library.borrow_mut().entries = order.to_vec();
+        true
+    }
+
+    /// Removes one library entry. A path that leaves the library folder is rejected.
+    pub fn remove_library(&self, id: &str) -> bool {
+        if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
+            return false;
+        }
+        let known = self
+            .shared
+            .library
+            .borrow()
+            .entries
+            .iter()
+            .any(|entry| entry == id);
+        if !known {
+            return false;
+        }
+        self.shared
+            .disk
+            .borrow_mut()
+            .remove_prefix(&format!("/data/featureLibrary/{id}/"));
+        {
+            let mut library = self.shared.library.borrow_mut();
+            library.entries.retain(|entry| entry != id);
+            library.names.remove(id);
+        }
+        let _ = write_manifest(&self.shared);
+        true
+    }
+
+    /// Opens one empty profile whose project object stays put when the active id changes.
+    pub fn scripted_default() -> Self {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "default".to_string(),
+            Profile {
+                directory: "/data/profiles/default".to_string(),
+            },
+        );
+        let project_cb: Rc<dyn Fn() -> Option<Rc<RefCell<Project>>>> = Rc::new(|| None);
+        let directory_cb: Rc<dyn Fn() -> String> = Rc::new(String::new);
+        let generation_cb: Rc<dyn Fn() -> u64> = Rc::new(|| 0);
+        let shared = Rc::new(Shared {
+            alive: Cell::new(true),
+            busy: Cell::new(false),
+            catalog: RefCell::new(Catalog {
+                active: "default".to_string(),
+                profiles,
+            }),
+            disk: RefCell::new(Disk {
+                files: HashMap::new(),
+                locked: HashSet::new(),
+            }),
+            library: RefCell::new(Library {
+                entries: Vec::new(),
+                names: HashMap::new(),
+                next: 0,
+            }),
+            next_feature: Cell::new(0),
+            script_model: RefCell::new(Some(Rc::new(RefCell::new(Project {
+                groups: Vec::new(),
+                features: Vec::new(),
+            })))),
+            script_generation: Cell::new(1),
+            script_directory: RefCell::new("/data/profiles/default".to_string()),
+            storage_ready: Cell::new(true),
+            project_cb: RefCell::new(project_cb),
+            directory_cb: RefCell::new(directory_cb),
+            generation_cb: RefCell::new(generation_cb),
+            on_stop: RefCell::new(None),
+            on_changed: RefCell::new(None),
+            on_saved: RefCell::new(None),
+            on_warning: RefCell::new(None),
+            on_library: RefCell::new(None),
+            #[cfg(test)]
+            queries: Cell::new(0),
+            #[cfg(test)]
+            stopped: Cell::new(0),
+            #[cfg(test)]
+            changed: Cell::new(0),
+            #[cfg(test)]
+            saved: Cell::new(0),
+            #[cfg(test)]
+            warnings: Cell::new(0),
+            #[cfg(test)]
+            library_changed: Cell::new(0),
+        });
+        let _ = shared
+            .disk
+            .borrow_mut()
+            .write("/data/profiles/default/project.json", b"P1\n");
+        let weak = Rc::downgrade(&shared);
+        *shared.project_cb.borrow_mut() = Rc::new({
+            let weak = weak.clone();
+            move || {
+                weak.upgrade()
+                    .and_then(|shared| shared.script_model.borrow().clone())
+            }
+        });
+        *shared.directory_cb.borrow_mut() = Rc::new({
+            let weak = weak.clone();
+            move || {
+                weak.upgrade()
+                    .map(|shared| shared.script_directory.borrow().clone())
+                    .unwrap_or_default()
+            }
+        });
+        *shared.generation_cb.borrow_mut() = Rc::new(move || {
+            weak.upgrade()
+                .map(|shared| shared.script_generation.get())
+                .unwrap_or(0)
+        });
+        Self {
+            shared,
+            owner: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn saved_count(&self) -> i32 {
+        self.shared.saved.get()
     }
 
     fn remove_with(&self, profile: &str, feature: &str) -> bool {
@@ -1109,9 +1493,14 @@ mod tests {
                 }),
                 library: RefCell::new(Library {
                     entries: Vec::new(),
+                    names: HashMap::new(),
                     next: 0,
                 }),
                 next_feature: Cell::new(0),
+                script_model: RefCell::new(None),
+                script_generation: Cell::new(1),
+                script_directory: RefCell::new(String::new()),
+                storage_ready: Cell::new(true),
                 project_cb: RefCell::new(project_cb),
                 directory_cb: RefCell::new(directory_cb),
                 generation_cb: RefCell::new(generation_cb),
