@@ -240,7 +240,7 @@ fn feature_from_value(value: &Value, frame: Option<TargetFrame>) -> Result<Featu
         "runMode",
         "RepeatCount",
     )));
-    feature.set_repeat_count(i64_or(json, "repeatCount", 1));
+    feature.set_repeat_count(number_or(json, "repeatCount", 1)?);
     feature.set_infinite_exit_after_consecutive_misses(i64_or(
         json,
         "infiniteExitAfterConsecutiveMisses",
@@ -335,6 +335,16 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
             .map(|(key, value)| (key.to_string(), value))
             .collect(),
     )
+}
+
+fn number_or(object: &Map<String, Value>, key: &str, default: i64) -> Result<i64, String> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|number| number as i64))
+            .ok_or_else(|| format!("{key} is not a number")),
+    }
 }
 
 fn i64_or(object: &Map<String, Value>, key: &str, default: i64) -> i64 {

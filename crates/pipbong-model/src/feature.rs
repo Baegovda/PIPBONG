@@ -94,6 +94,10 @@ impl Feature {
         &self.name
     }
 
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+    }
+
     pub fn group_id(&self) -> &str {
         &self.group_id
     }
